@@ -16,8 +16,8 @@ if [ "${1:-}" = "--check-recipe" ]; then
   [ -f "$RECIPE" ] || { echo "missing $RECIPE" >&2; exit 1; }
   [ -e "$DELEGATE" ] || { echo "missing upstream delegate $DELEGATE" >&2; exit 1; }
   grep -q 'unit_id = "linux-tar-gz-arm64"' "$RECIPE"
-  grep -q 'artifact_name = "totaldrop-linux-0.3.0-beta.6-arm64.tar.gz"' "$RECIPE"
-  echo "recipe check ok: linux-tar-gz-arm64 -> totaldrop-linux-0.3.0-beta.6-arm64.tar.gz"
+  grep -q 'artifact_name = "totaldrop-linux-0.3.0-beta.7-arm64.tar.gz"' "$RECIPE"
+  echo "recipe check ok: linux-tar-gz-arm64 -> totaldrop-linux-0.3.0-beta.7-arm64.tar.gz"
   exit 0
 fi
 
@@ -26,9 +26,9 @@ if [ "${1:-}" = "--package-staged" ]; then
   OUT_DIR="${3:?missing output directory}"
   stage_root=$(mktemp -d)
   trap 'rm -rf "$stage_root"' EXIT
-  pkg_root="$stage_root/totaldrop-linux-0.3.0-beta.6-arm64"
+  pkg_root="$stage_root/totaldrop-linux-0.3.0-beta.7-arm64"
   mkdir -p "$pkg_root/bin" "$pkg_root/share/applications" "$pkg_root/share/metainfo" "$pkg_root/share/icons/hicolor/scalable/apps" "$pkg_root/LICENSES"
-  for bin_name in totaldrop totaldrop-linux; do
+  for bin_name in totaldrop totaldrop-desktop; do
     if [ -f "$STAGE_IN/$bin_name" ]; then
       cp "$STAGE_IN/$bin_name" "$pkg_root/bin/$bin_name"
       chmod 0755 "$pkg_root/bin/$bin_name"
@@ -45,7 +45,7 @@ PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}"
 BIN_DIR="${HOME}/.local/bin"
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p "$BIN_DIR" "$PREFIX/applications" "$PREFIX/metainfo" "$PREFIX/icons/hicolor/scalable/apps"
-for b in totaldrop totaldrop-linux; do
+for b in totaldrop totaldrop-desktop; do
   [ -f "$SRC_DIR/bin/$b" ] && install -m 0755 "$SRC_DIR/bin/$b" "$BIN_DIR/$b"
 done
 install -m 0644 "$SRC_DIR/share/applications/app.totaldrop.TotalDrop.desktop" "$PREFIX/applications/"
@@ -54,9 +54,9 @@ install -m 0644 "$SRC_DIR/share/icons/hicolor/scalable/apps/app.totaldrop.TotalD
 EOF_INST
   chmod 0755 "$pkg_root/install-user.sh"
   mkdir -p "$OUT_DIR"
-  tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-1760000000}" --owner=0 --group=0 --numeric-owner -cf - -C "$stage_root" "totaldrop-linux-0.3.0-beta.6-arm64" | gzip -n >"$OUT_DIR/totaldrop-linux-0.3.0-beta.6-arm64.tar.gz"
-  (cd "$OUT_DIR" && sha256sum "totaldrop-linux-0.3.0-beta.6-arm64.tar.gz" >SHA256SUMS)
-  echo "packaged linux-tar-gz-arm64 -> $OUT_DIR/totaldrop-linux-0.3.0-beta.6-arm64.tar.gz"
+  tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-1760000000}" --owner=0 --group=0 --numeric-owner -cf - -C "$stage_root" "totaldrop-linux-0.3.0-beta.7-arm64" | gzip -n >"$OUT_DIR/totaldrop-linux-0.3.0-beta.7-arm64.tar.gz"
+  (cd "$OUT_DIR" && sha256sum "totaldrop-linux-0.3.0-beta.7-arm64.tar.gz" >SHA256SUMS)
+  echo "packaged linux-tar-gz-arm64 -> $OUT_DIR/totaldrop-linux-0.3.0-beta.7-arm64.tar.gz"
   exit 0
 fi
 
