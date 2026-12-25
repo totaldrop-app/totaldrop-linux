@@ -1,0 +1,43 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+    # cxx-qt-gen 0.10.0 emits cxxbridge1$205 symbols via cxx-gen 0.7.205;
+    # bumping cxx to 1.0.206 breaks Linux Qt linking until cxx-qt updates (totaldrop-app/totaldrop#878).
+    ignore:
+      - dependency-name: "cxx"
+        versions: ["> 1.0.205"]
+  # Base images are pinned by digest; Dependabot bumps digests only.
+  - package-ecosystem: docker
+    directories:
+      - /target-x86_64/deb
+      - /target-x86_64/rpm
+      - /target-arm64/deb
+      - /target-arm64/rpm
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  # Actions are pinned to commit SHAs; Dependabot keeps SHA and version comments current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns: ["*"]
