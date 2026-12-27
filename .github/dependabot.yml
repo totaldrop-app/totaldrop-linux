@@ -1,23 +1,24 @@
+# SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    cooldown:
-      default-days: 3
-    groups:
-      rust-dependencies:
-        patterns: ["*"]
-    # cxx-qt-gen 0.10.0 emits cxxbridge1$205 symbols via cxx-gen 0.7.205;
-    # bumping cxx to 1.0.206 breaks Linux Qt linking until cxx-qt updates (totaldrop-app/totaldrop#878).
-    ignore:
-      - dependency-name: "cxx"
-        versions: ["> 1.0.205"]
+  # Cargo version updates are deferred until upstream totaldrop cutover completes:
+  # mirrored crates/ share Cargo.lock with totaldrop-app/totaldrop, so bumps here
+  # would duplicate review and be overwritten on resync. Security advisories remain
+  # covered by CI cargo-deny and Dependabot alerts.
+  #
+  # When re-enabling cargo after cutover, keep the cxx > 1.0.205 ignore
+  # (totaldrop-app/totaldrop#878) until cxx-qt updates past cxx-gen 0.7.205.
+  #
   # Base images are pinned by digest; Dependabot bumps digests only.
+  # Note: Debian digest bumps fail packaging-common/check-versions.sh:118 until
+  # the container pin in .github/workflows/ci.yml:83 is updated by hand.
+  # When #16 adds alpine and flatpak-github-actions images, copy the main
+  # repository's minor/patch ignores for those images here.
   - package-ecosystem: docker
     directories:
+      - /packaging-common/containers
       - /target-x86_64/deb
       - /target-x86_64/rpm
       - /target-arm64/deb
@@ -27,10 +28,15 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 3
+    groups:
+      base-images:
+        patterns: ["*"]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
   # Actions are pinned to commit SHAs; Dependabot keeps SHA and version comments current.
+  # Note: tools/verify-linux-desktop-assets.py:31 pins actions/upload-artifact;
+  # grouped PRs touching that action stay red until that constant is updated by hand.
   - package-ecosystem: github-actions
     directory: /
     schedule:
