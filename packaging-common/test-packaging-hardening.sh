@@ -238,4 +238,8 @@ grep -F -- 'case " ${RUSTFLAGS:-} "' "$here/appimage/build.sh" >/dev/null
 grep -F -- '-Wp,-D_FORTIFY_SOURCE=2' "$here/appimage/build.sh" >/dev/null
 grep -F -- 'LC_ALL=C readelf -d -W "$bin"' "$here/cli/build-linux-cli.sh" >/dev/null
 
+if [ "$(grep -v '^[[:space:]]*#' "$here/rpm/totaldrop-opensuse.spec" | grep -cF -- 'export RUSTFLAGS="$base_a64_rustflags"' || true)" -lt 2 ]; then
+  echo "FAIL: rpm/totaldrop-opensuse.spec must export RUSTFLAGS on aarch64 so Cargo does not ignore -fuse-ld=bfd" >&2
+  exit 1
+fi
 echo "packaging hardening checks passed"
