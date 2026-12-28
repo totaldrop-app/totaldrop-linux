@@ -6,8 +6,16 @@ title = "TotalDrop Linux Gitleaks Configuration"
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Allowlist initial root commit false-positive on stream AEAD cipher name in README"
+[[allowlists]]
+description = "Allowlist initial root commit false-positive on stream AEAD cipher name in README.md"
+condition = "AND"
 commits = [
     "ba5ffd5f3e491ecbd035ed2a246383084634ca27",
+]
+paths = [
+    '''^README\.md$''',
+]
+regexTarget = "line"
+regexes = [
+    '''Ed25519 keys, ChaCha20-Poly1305 AEAD''',
 ]

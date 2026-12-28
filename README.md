@@ -18,7 +18,7 @@
 
 Native Wayland Qt 6 desktop application (`totaldrop-desktop`) and command-line client (`totaldrop`) for **[TotalDrop](https://totaldrop.app)** — direct, end-to-end encrypted file, folder, and text transfers without accounts, sign-ups, or unencrypted cloud storage.
 
-Synced at upstream commit `ebe2b19` (`totaldrop-linux` `0.3.0-beta.6`, core workspace crates `0.2.0-beta.5`, Rust `1.99.1` / Edition `2024`).
+Synced at `totaldrop-app/totaldrop#860` (`b9ee3711`) plus `totaldrop#1004`/`#1005` security hardening (`totaldrop-linux` `0.3.0-beta.7`, core workspace crates `0.2.0-beta.6`, Rust `1.99.1` / Edition `2024`; tracked in #29).
 
 ---
 
@@ -40,7 +40,7 @@ Synced at upstream commit `ebe2b19` (`totaldrop-linux` `0.3.0-beta.6`, core work
 │   └── totaldrop-cli/          #   `totaldrop` CLI binary (send, receive, code) + sandbox mount guard
 │
 ├── ui-qt6-wayland/             # LAYER 2: Shared Native Wayland Qt 6 / QML Shell (`totaldrop-desktop`)
-│   ├── src/bridge/             #   CXX-Qt 0.8 QObject bridge (`TotalDropApp`) driving Tokio transfers
+│   ├── src/bridge/             #   CXX-Qt 0.10 QObject bridge (`TotalDropApp`) driving Tokio transfers
 │   ├── src/theme/              #   Live palette, font & corner-radius engine (Omarchy/Plasma/Hyprland/GNOME)
 │   ├── src/desktop.rs          #   Wayland environment detection, D-Bus notifications & URI opener
 │   ├── src/instance.rs         #   `org.freedesktop.Application` single-instance D-Bus + xdg-activation
@@ -95,7 +95,7 @@ Synced at upstream commit `ebe2b19` (`totaldrop-linux` `0.3.0-beta.6`, core work
   - Watches `~/.config/omarchy/current` (`inotify` via `notify`) so switching themes with Omarchy's theme switcher updates background, foreground, accent, selection, and terminal palette colors live without restarting the window.
   - Reads font families from `~/.config/omarchy/current/theme/alacritty.toml` (and `~/.config/alacritty/alacritty.toml`) and uses crisp, low-radius tiling geometry rather than foreign mobile or web chrome.
 - **Hyprland**:
-  - Connects to Hyprland's IPC socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`) to query `decoration:rounding` (`j/getoption decoration:rounding`) and subscribes to `.socket2.sock` `configreloaded` events so interactive controls match the compositor's exact corner radius in real time. Inside Flatpak, `xdg-run/hypr` is intentionally omitted because `:ro` does not block Unix socket `connect()`/`write()`, so Flatpak builds use the default corner radius without adding extra host mounts (`packaging-common/flatpak/app.totaldrop.TotalDrop.yml`, `totaldrop-app/totaldrop#770`).
+  - Connects to Hyprland's IPC socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`) to query `decoration:rounding` (`j/getoption decoration:rounding`) and subscribes to `.socket2.sock` `configreloaded` events so interactive controls match the compositor's exact corner radius in real time. Inside Flatpak, `xdg-run/hypr` is intentionally omitted because `:ro` does not block Unix socket `connect()`/`write()`, so Flatpak builds read `decoration:rounding` from plain config files via `xdg-config/hypr:ro` without mounting the IPC socket (`packaging-common/flatpak/app.totaldrop.TotalDrop.yml`, `totaldrop-app/totaldrop#770`).
   - Works seamlessly behind restrictive host firewalls (such as `ufw` denying incoming UDP by default) via simultaneous outbound hole-punching and encrypted relay fallback.
 - **KDE Plasma 6**:
   - Adopts the native `QGuiApplication::palette()`, `kdeglobals`, and the system `org.kde.desktop` Breeze `QQuickStyle` when `qqc2-desktop-style` / `kf6-qqc2-desktop-style` is installed.
@@ -106,7 +106,7 @@ Synced at upstream commit `ebe2b19` (`totaldrop-linux` `0.3.0-beta.6`, core work
   - Ships a `nautilus-python` extension (`totaldrop_nautilus.py`) for GNOME Files (Nautilus) and a `.nemo_action` integration for Cinnamon's Nemo file manager.
 - **Single-Instance D-Bus Activation & XDG Portals**:
   - Implements `org.freedesktop.Application` (`app.totaldrop.TotalDrop` at `/app/totaldrop/TotalDrop`): launching `"Send with TotalDrop"` from Dolphin/Nautilus/Nemo or choosing taskbar actions (`send-files`, `receive-files`) forwards `file://` URIs and `xdg_activation_v1` focus tokens directly to an existing window.
-  - Uses `org.freedesktop.portal.FileChooser` (`QFileDialog`) for zero-permission sandbox file selection and `org.freedesktop.Notifications` for transfer completion notifications with click-to-reveal support.
+  - Uses `org.freedesktop.portal.FileChooser` (`QFileDialog`) for zero-permission sandbox file selection and `org.freedesktop.portal.Notification` inside Flatpak (or `org.freedesktop.Notifications` outside sandboxes) for transfer completion notifications with click-to-reveal support.
 - **SteamOS & Steam Deck Game Mode**:
   - Packaged as a KDE 6.11 Wayland Flatpak (`app.totaldrop.TotalDrop`) compatible with SteamOS's immutable filesystem and `gamescope` Wayland compositor.
   - Full keyboard and controller directional focus support (`FocusScroller.qml`), portal-backed file picking, and automatic `~/Downloads/TotalDrop` destination confinement inside Flatpak sandboxes.

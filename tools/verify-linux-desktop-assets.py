@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Desktop metadata, Kose SVG icon, and 16-subplatform Node 24 workflow verifier for totaldrop-linux.
+"""Desktop metadata, Beam Drop SVG icon, and 16-subplatform Node 24 workflow verifier for totaldrop-linux.
 
 Validates:
   - `ui-qt6-wayland/Cargo.toml` version parity across all 16 `subplatforms/*/*/RECIPE.toml`
@@ -14,13 +14,13 @@ Validates:
     desktop actions, `MimeType=x-scheme-handler/totaldrop;`, `StartupWMClass`)
   - `packaging-common/linux/app.totaldrop.TotalDrop.metainfo.xml` (valid XML,
     35-language `<summary>` & `<description>`, latest `<release>` matching Cargo version)
-  - Canonical Kose SVG icon geometry (`M55 15H97V57A42 42 0 1 1 55 15Z`, ADR 0012)
-    in both full-color and symbolic Linux icons
+  - Canonical Beam Drop SVG icon geometry (ADR 0030) in both full-color and symbolic Linux icons
   - Nemo and Dolphin file-manager action definitions
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -29,7 +29,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 EXPECTED_UPLOAD_ARTIFACT_PIN = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-KOSE_PATH_DATA = "M55 15H97V57A42 42 0 1 1 55 15Z"
+BEAM_DROP_PATH_DATA = (
+    "M56.00 13.00L77.39 34.39L28.12 83.66A35.00 35.00 0 0 1 31.25 37.75Z"
+    "M83.88 41.34A35.00 35.00 0 0 1 34.84 90.38Z"
+)
 EXPECTED_L10N_LOCALES = 35
 EXPECTED_UNITS = 16
 
@@ -59,15 +62,16 @@ def main() -> int:
             fail(f"{rel_recipe}: version {data['version']!r} != {app_version!r}")
         if app_version not in data["artifact_name"]:
             fail(f"{rel_recipe}: artifact_name {data['artifact_name']!r} missing {app_version!r}")
-        if data["runner"] not in ("ubuntu-latest", "ubuntu-24.04-arm"):
-            fail(f"{rel_recipe}: unexpected Linux runner {data['runner']!r}")
+        expected_runner = "ubuntu-24.04-arm" if data["arch"] == "arm64" else "ubuntu-24.04"
+        if data["runner"] != expected_runner:
+            fail(f"{rel_recipe}: unexpected Linux runner {data['runner']!r} for arch {data['arch']!r} (expected {expected_runner!r})")
 
         wf_rel = data["workflow"]
         wf_path = REPO_ROOT / wf_rel
         if not wf_path.is_file():
             fail(f"missing workflow {wf_rel}")
         wf_text = wf_path.read_text(encoding="utf-8")
-        if f"runs-on: {data['runner']}" not in wf_text:
+        if not re.search(rf"^\s*runs-on:\s*{re.escape(data['runner'])}\s*$", wf_text, re.MULTILINE):
             fail(f"{wf_rel}: runs-on does not match RECIPE runner {data['runner']!r}")
         if data["artifact_name"] not in wf_text:
             fail(f"{wf_rel}: missing artifact_name {data['artifact_name']!r}")
@@ -120,7 +124,7 @@ def main() -> int:
     if latest_rel != tilde_version:
         fail(f"{meta_path.name}: latest release {latest_rel!r} != {tilde_version!r}")
 
-    # 5. Verify canonical Kose SVG icon geometry (ADR 0012)
+    # 5. Verify canonical Beam Drop SVG icon geometry (ADR 0030)
     for svg_rel in (
         "packaging-common/linux/app.totaldrop.TotalDrop.svg",
         "packaging-common/linux/app.totaldrop.TotalDrop-symbolic.svg",
@@ -128,8 +132,8 @@ def main() -> int:
         svg_path = REPO_ROOT / svg_rel
         svg_root = ET.parse(svg_path).getroot()
         paths = [el.attrib.get("d", "") for el in svg_root.iter() if el.tag.endswith("path")]
-        if KOSE_PATH_DATA not in paths:
-            fail(f"{svg_rel}: missing canonical Kose path {KOSE_PATH_DATA!r}")
+        if BEAM_DROP_PATH_DATA not in paths:
+            fail(f"{svg_rel}: missing canonical Beam Drop path {BEAM_DROP_PATH_DATA!r}")
 
     # 6. Verify Nemo & Dolphin file-manager actions exist and invoke totaldrop-desktop
     for fm_rel in (
@@ -145,7 +149,7 @@ def main() -> int:
     print(
         f"linux desktop assets & subplatforms OK: version={app_version} "
         f"(metainfo={tilde_version}), 16 Node 24 pkg workflows aligned, "
-        f"35-language desktop/AppStream & Kose SVGs verified."
+        f"35-language desktop/AppStream & Beam Drop SVGs verified."
     )
     return 0
 

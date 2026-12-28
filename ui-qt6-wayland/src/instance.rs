@@ -22,7 +22,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use zbus::OwnedVariant;
@@ -61,6 +62,7 @@ const QT_VALUE_OPTIONS: [&str; 16] = [
 
 /// Limits on what another process may hand the window: every item is
 /// looked at on the GUI thread.
+/// Keep `MAX_ARGS` in sync with `maxPendingFiles` in `ui-qt6-wayland/qml/SendPage.qml`.
 const MAX_ARGS: usize = 1024;
 const MAX_ARG_BYTES: usize = 16 * 1024;
 const MAX_CALL_BYTES: usize = 1024 * 1024;
@@ -71,6 +73,11 @@ const MAX_PENDING: usize = 16;
 /// Platform-data key for the screen, which `Open` has no argument for.
 const SCREEN_KEY: &str = "app.totaldrop.screen";
 
+/// Flag [`Request::args`] adds when a Flatpak window drops paths it cannot
+/// read (#357). Options from outside never enter `items`, so only `args`
+/// produces it.
+const FLATPAK_UNREADABLE_ARG: &str = "--flatpak-unreadable";
+
 /// What a launch asks the window to show.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -79,6 +86,9 @@ pub struct Request {
     pub items: Vec<String>,
     /// `send`, `receive` or `settings`.
     pub screen: Option<String>,
+    /// At least one local path could not be read inside the Flatpak
+    /// sandbox and was left out (#357).
+    pub unreadable_in_flatpak: bool,
 }
 
 impl Request {
@@ -116,9 +126,13 @@ impl Request {
         out
     }
 
-    /// The list QML reads: the items, then `--screen=…`.
+    /// The list QML reads: the items, `--flatpak-unreadable` when the
+    /// sandbox could not read a handed-over path, then `--screen=…`.
     pub fn args(&self) -> Vec<String> {
         let mut out = self.items.clone();
+        if self.unreadable_in_flatpak {
+            out.push(FLATPAK_UNREADABLE_ARG.to_owned());
+        }
         if let Some(s) = &self.screen {
             out.push(format!("--screen={s}"));
         }
@@ -164,6 +178,7 @@ impl Request {
         Self {
             items,
             screen: screen.filter(|s| SCREENS.contains(s)).map(str::to_owned),
+            unreadable_in_flatpak: false,
         }
     }
 }
@@ -259,6 +274,223 @@ pub fn listen(deliver: impl Fn(Opened) + Send + 'static) {
     inbox.deliver = Some(Box::new(deliver));
 }
 
+/// Shared delivery sink and Receive-link watermark (#357).
+///
+/// Keeping `deliver` and `latest_link_seq` under one mutex prevents a race
+/// where an older path-only probe finishes filtering just as a newer
+/// Receive-link `Open` bypasses the queue.
+struct DeliveryState {
+    deliver: Box<dyn Fn(Opened) + Send>,
+    latest_link_seq: u64,
+}
+
+/// One Flatpak path probe waiting for the hand-off worker, in arrival order (#357).
+struct DeliveryJob {
+    seq: u64,
+    opened: Opened,
+    package: Package,
+}
+
+/// One worker thread behind a bounded queue: keeps the D-Bus and GUI
+/// threads off the filesystem while serializing Flatpak path probes and
+/// capping queued work (#357).
+///
+/// Non-probing calls (`filter: None`: `Activate`, `ActivateAction`, and
+/// pathless or Receive-link `Open`) always deliver directly without entering
+/// the probe channel, so a stalled FUSE or NFS mount can never prevent the
+/// window from being raised or trap an activation arriving just after a probe
+/// was queued. Path-only probes queued before a delivered Receive link are
+/// dropped instead of covering the Receive screen.
+struct DeliveryQueue {
+    next_seq: AtomicU64,
+    tx: Mutex<std::sync::mpsc::SyncSender<DeliveryJob>>,
+    state: Arc<Mutex<DeliveryState>>,
+}
+
+impl DeliveryQueue {
+    fn new(deliver: impl Fn(Opened) + Send + 'static) -> Self {
+        Self::with_filter(deliver, |req, package| {
+            let mountinfo = mountinfo_for(package, &req);
+            filter_for_window(req, package, mountinfo.as_deref())
+        })
+    }
+
+    fn with_filter(
+        deliver: impl Fn(Opened) + Send + 'static,
+        filter: impl Fn(Request, Package) -> Request + Send + 'static,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(DeliveryState {
+            deliver: Box::new(deliver),
+            latest_link_seq: 0,
+        }));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DeliveryJob>(MAX_PENDING);
+        let worker_state = Arc::clone(&state);
+        let worker = move || {
+            while let Ok(mut job) = rx.recv() {
+                job.opened.request = filter(job.opened.request, job.package);
+                let state = worker_state.lock().unwrap_or_else(PoisonError::into_inner);
+                if job.seq < state.latest_link_seq {
+                    eprintln!(
+                        "totaldrop-desktop: dropping stale Flatpak path probe superseded by a newer Receive link"
+                    );
+                    continue;
+                }
+                (state.deliver)(job.opened);
+            }
+        };
+        // If the OS refuses a thread, `rx` drops cleanly and `enqueue` returns
+        // `false` for path probes while non-probing calls still deliver directly.
+        let _ = std::thread::Builder::new()
+            .name("totaldrop-handoff".into())
+            .spawn(worker);
+        Self {
+            next_seq: AtomicU64::new(1),
+            tx: Mutex::new(tx),
+            state,
+        }
+    }
+
+    fn alloc_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn deliver_now(&self, opened: Opened) {
+        let seq = self.alloc_seq();
+        self.deliver_with_seq(opened, seq, false);
+    }
+
+    fn deliver_with_seq(&self, opened: Opened, seq: u64, is_probe: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_probe && seq < state.latest_link_seq {
+            eprintln!(
+                "totaldrop-desktop: dropping stale Flatpak path probe superseded by a newer Receive link"
+            );
+            return;
+        }
+        if has_receive_link(&opened.request) && seq > state.latest_link_seq {
+            state.latest_link_seq = seq;
+        }
+        (state.deliver)(opened);
+    }
+
+    /// Enqueue `opened` without blocking the caller.
+    ///
+    /// Non-probing calls (`filter: None`) deliver directly so a stalled mount
+    /// can never block window activation. Path-carrying Flatpak probes
+    /// (`filter: Some`) serialize on the bounded worker and return `false`
+    /// (logging a warning) when the queue is full or the worker exited.
+    fn enqueue(&self, opened: Opened, filter: Option<Package>) -> bool {
+        let seq = self.alloc_seq();
+        let Some(package) = filter else {
+            self.deliver_with_seq(opened, seq, false);
+            return true;
+        };
+        self.try_enqueue(seq, opened, package).is_none()
+    }
+
+    fn try_enqueue(&self, seq: u64, opened: Opened, package: Package) -> Option<DeliveryJob> {
+        let tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        match tx.try_send(DeliveryJob {
+            seq,
+            opened,
+            package,
+        }) {
+            Ok(()) => None,
+            Err(err) => {
+                eprintln!("totaldrop-desktop: hand-off queue full; dropping Flatpak path probe");
+                let job = match err {
+                    std::sync::mpsc::TrySendError::Full(job)
+                    | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+                };
+                Some(job)
+            }
+        }
+    }
+
+    /// Deliver a D-Bus `Open` hand-off: non-probing requests deliver directly,
+    /// while Flatpak path probes serialize on the bounded worker. If the worker
+    /// queue is full, drop only the unprobed local paths in place and deliver
+    /// any remaining non-path items, screen, and activation token so links,
+    /// screen requests, and window activation still succeed (#357).
+    fn enqueue_open(&self, opened: Opened, package: Package) {
+        let seq = self.alloc_seq();
+        if !needs_sandbox_filter(package, &opened.request) {
+            self.deliver_with_seq(opened, seq, false);
+            return;
+        }
+        if let Some(mut rejected) = self.try_enqueue(seq, opened, package) {
+            rejected
+                .opened
+                .request
+                .items
+                .retain(|i| !i.starts_with('/'));
+            rejected.opened.request.unreadable_in_flatpak = false;
+            self.deliver_with_seq(rejected.opened, rejected.seq, true);
+        }
+    }
+}
+
+static DELIVERY_QUEUE: OnceLock<DeliveryQueue> = OnceLock::new();
+
+fn delivery_queue() -> &'static DeliveryQueue {
+    DELIVERY_QUEUE.get_or_init(|| DeliveryQueue::new(push))
+}
+
+/// Whether `req` carries a valid TotalDrop receive link or code.
+fn has_receive_link(req: &Request) -> bool {
+    req.items
+        .iter()
+        .any(|i| !i.starts_with("--") && totaldrop_proto::TransferCode::from_link(i).is_some())
+}
+
+/// Whether `req` needs Flatpak sandbox path checks (#357).
+///
+/// Matches `Main.qml:openArgs`: when a request carries a valid TotalDrop
+/// receive link or code, Receive takes precedence and accompanying local paths
+/// are ignored, so probing them must not stall or reorder the link behind the
+/// hand-off worker.
+fn needs_sandbox_filter(package: Package, req: &Request) -> bool {
+    package == Package::Flatpak
+        && req.items.iter().any(|i| i.starts_with('/'))
+        && !has_receive_link(req)
+}
+
+/// Split the first launch's command line into arguments ready for the GUI
+/// thread and work that must run off-thread (#357).
+///
+/// Outside Flatpak, or when no local path was passed, returns
+/// [`Request::args`] immediately without probing sandbox mounts or spawning
+/// the hand-off worker thread. Inside Flatpak with local paths, queues sandbox
+/// filtering on the hand-off worker so the filtered result arrives through
+/// [`listen`] instead of probing a potentially stalled mount on the GUI
+/// thread. If the worker queue cannot accept the job, falls back to returning
+/// the unfiltered arguments so first-launch paths are not silently dropped.
+pub fn start_args(args: impl IntoIterator<Item = OsString>, cwd: &Path) -> Vec<String> {
+    let req = Request::from_args(args, cwd);
+    let package = Package::current();
+    if !needs_sandbox_filter(package, &req) {
+        return req.args();
+    }
+    start_args_with(req, package, delivery_queue())
+}
+
+fn start_args_with(req: Request, package: Package, queue: &DeliveryQueue) -> Vec<String> {
+    if needs_sandbox_filter(package, &req) {
+        let fallback = req.args();
+        if queue.enqueue(
+            Opened {
+                request: req,
+                token: None,
+            },
+            Some(package),
+        ) {
+            return Vec::new();
+        }
+        return fallback;
+    }
+    req.args()
+}
+
 fn text(platform_data: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     platform_data
         .get(key)
@@ -276,7 +508,9 @@ fn token(platform_data: &HashMap<String, OwnedVariant>) -> Option<String> {
 
 /// `org.freedesktop.Application`, as the Desktop Entry Specification
 /// defines it.
-struct Application;
+struct Application {
+    package: Package,
+}
 
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
@@ -289,10 +523,26 @@ impl Application {
 
     fn open(&self, uris: Vec<String>, platform_data: HashMap<String, OwnedVariant>) {
         let screen = text(&platform_data, SCREEN_KEY);
-        push(Opened {
-            request: Request::from_open(&uris, screen.as_deref()),
+        let req = Request::from_open(&uris, screen.as_deref());
+        let opened = Opened {
+            request: req,
             token: token(&platform_data),
-        });
+        };
+        if !needs_sandbox_filter(self.package, &opened.request) {
+            if let Some(queue) = DELIVERY_QUEUE.get() {
+                queue.deliver_now(opened);
+            } else {
+                push(opened);
+            }
+            return;
+        }
+        // Probing host paths (`metadata` / `read_dir` / `canonicalize`) can
+        // block on a stalled FUSE or NFS mount; Flatpak path probes serialize
+        // on the single bounded hand-off worker so `Open` returns before the
+        // second launch's `TIMEOUT`, while non-probing calls (`Activate`,
+        // `ActivateAction`, and non-Flatpak launches) deliver directly without
+        // spawning or waiting behind the worker (#357).
+        delivery_queue().enqueue_open(opened, self.package);
     }
 
     fn activate_action(
@@ -308,6 +558,7 @@ impl Application {
             request: Request {
                 items: Vec::new(),
                 screen: Some(action_name),
+                unreadable_in_flatpak: false,
             },
             token: token(&platform_data),
         });
@@ -327,7 +578,7 @@ pub enum Package {
 impl Package {
     /// The package this program is.
     pub fn current() -> Self {
-        if crate::theme::host::sandboxed() {
+        if crate::theme::host::is_flatpak() {
             Self::Flatpak
         } else {
             Self::System
@@ -357,6 +608,67 @@ impl Package {
             Self::System => "otherPackageSystem",
         }
     }
+}
+
+/// Read `/proc/self/mountinfo` only when a real Flatpak window has local
+/// paths to check.
+fn mountinfo_for(package: Package, req: &Request) -> Option<String> {
+    (needs_sandbox_filter(package, req) && crate::theme::host::sandboxed())
+        .then(|| std::fs::read_to_string("/proc/self/mountinfo").ok())
+        .flatten()
+}
+
+/// Leave out local paths a Flatpak window cannot read (#357), and set
+/// [`Request::unreadable_in_flatpak`] when any were dropped.
+fn filter_for_window(mut req: Request, package: Package, mountinfo: Option<&str>) -> Request {
+    if package != Package::Flatpak {
+        return req;
+    }
+    let before = req.items.len();
+    req.items
+        .retain(|item| !item.starts_with('/') || readable_in_sandbox(Path::new(item), mountinfo));
+    req.unreadable_in_flatpak = req.items.len() < before;
+    req
+}
+
+/// Whether the Flatpak sandbox can read `path` from the host: it must be a
+/// readable regular file or folder, and not one of the memory-only parent
+/// folders (`~`, `~/Downloads`) bubblewrap makes on its own tmpfs.
+fn readable_in_sandbox(path: &Path, mountinfo: Option<&str>) -> bool {
+    // Open with O_NONBLOCK first and check file type on the opened handle so a
+    // FIFO swapped in at `path` (TOCTOU) cannot block the hand-off worker (#357).
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.is_dir() {
+        if std::fs::read_dir(path).is_err() {
+            return false;
+        }
+    } else if !meta.is_file() {
+        return false;
+    }
+    if let Some(table) = mountinfo {
+        // `canonicalize` can still fail after `open` if a parent folder is
+        // unlinked or loses execute permission concurrently; treat that as
+        // unreadable rather than checking a non-canonical path against mountinfo.
+        let Ok(resolved) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if !totaldrop_core::sandbox::from_host(table, &resolved) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `app.totaldrop.TotalDrop.Instance`: what a later launch may ask the
@@ -427,7 +739,7 @@ async fn hand_off(
     // The interfaces are served before the name is taken, so no call can
     // arrive at a name without them.
     let conn = bus
-        .serve_at(OBJECT_PATH, Application)
+        .serve_at(OBJECT_PATH, Application { package: ours })
         .serve_at(OBJECT_PATH, Instance { package: ours })
         .method_timeout(TIMEOUT)
         .build()
@@ -656,6 +968,7 @@ mod tests {
         let second = Request {
             items: vec!["/tmp/td-a.txt".into()],
             screen: Some("send".into()),
+            unreadable_in_flatpak: false,
         };
         let claim = try_claim_on(bus.builder(), &second, Package::System).await;
         // Same package: nothing to explain.
@@ -714,7 +1027,12 @@ mod tests {
         listen(move |o| tx.send(o).unwrap());
         let old = bus
             .builder()
-            .serve_at(OBJECT_PATH, Application)
+            .serve_at(
+                OBJECT_PATH,
+                Application {
+                    package: Package::System,
+                },
+            )
             .build()
             .await
             .unwrap();
@@ -879,6 +1197,7 @@ mod tests {
         let r = Request {
             items: vec!["/tmp/ğüş #1%.txt".into(), "7-a-b".into()],
             screen: None,
+            unreadable_in_flatpak: false,
         };
         let uris = r.uris();
         assert_eq!(uris[0], "file:///tmp/%C4%9F%C3%BC%C5%9F%20%231%25.txt");
@@ -944,7 +1263,12 @@ mod tests {
         let (_server, client) = futures_util::try_join!(
             Builder::authenticated_socket(a, guid.clone())
                 .p2p()
-                .serve_at(OBJECT_PATH, Application)
+                .serve_at(
+                    OBJECT_PATH,
+                    Application {
+                        package: Package::System,
+                    },
+                )
                 .build(),
             Builder::authenticated_socket(b, guid).p2p().build(),
         )
@@ -1021,5 +1345,561 @@ mod tests {
 
         call("Activate", vec![], None).await.unwrap();
         assert_eq!(rx.recv().unwrap().request, Request::default());
+    }
+
+    /// When the Flatpak window is open and the system package's "Send with
+    /// TotalDrop" hands over host paths over `org.freedesktop.Application.Open`
+    /// (#357), paths the sandbox cannot read are left out and flagged so the
+    /// window tells the person why, while readable paths and links still
+    /// come through.
+    #[tokio::test]
+    async fn a_flatpak_window_flags_unreadable_paths_from_open() {
+        let _one = ONE_INBOX.lock().await;
+        let Some(bus) = PrivateBus::start() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no private session bus: dbus-daemon is missing or failed (see its stderr)"
+            );
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen(move |o| tx.send(o).unwrap());
+
+        let d = tmp();
+        let readable = d.join("portal-file.txt");
+        std::fs::write(&readable, b"ok").unwrap();
+        let readable_str = readable.display().to_string();
+        let missing = d.join("host-only.pdf").display().to_string();
+
+        let flatpak_win = try_claim_on(bus.builder(), &Request::default(), Package::Flatpak).await;
+        assert!(matches!(flatpak_win, Ok(Claim::Owner(_))), "Flatpak window");
+
+        // Only an unreadable host path: dropped, and `--flatpak-unreadable`
+        // tells QML to open Send and explain why.
+        let from_menu = Request {
+            items: vec![missing.clone()],
+            screen: None,
+            unreadable_in_flatpak: false,
+        };
+        let claim = try_claim_on(bus.builder(), &from_menu, Package::System).await;
+        assert!(matches!(
+            claim,
+            Ok(Claim::Forwarded {
+                other: Some(Package::Flatpak)
+            })
+        ));
+        let got = rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(got.request.items.is_empty());
+        assert!(got.request.unreadable_in_flatpak);
+        assert_eq!(got.request.args(), [FLATPAK_UNREADABLE_ARG]);
+
+        // One readable path (as from ~/Downloads/TotalDrop or the portal)
+        // together with one unreadable host path: the readable file is kept
+        // and the unreadable one is flagged.
+        let mixed = Request {
+            items: vec![readable_str.clone(), missing],
+            screen: None,
+            unreadable_in_flatpak: false,
+        };
+        try_claim_on(bus.builder(), &mixed, Package::System)
+            .await
+            .unwrap();
+        let got = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(got.request.items, [readable_str.as_str()]);
+        assert!(got.request.unreadable_in_flatpak);
+        assert_eq!(
+            got.request.args(),
+            [readable_str.as_str(), FLATPAK_UNREADABLE_ARG]
+        );
+
+        // Readable paths and TotalDrop links pass through without the flag.
+        let ok = Request {
+            items: vec![readable_str.clone(), "totaldrop:7-abandon-ability".into()],
+            screen: None,
+            unreadable_in_flatpak: false,
+        };
+        try_claim_on(bus.builder(), &ok, Package::System)
+            .await
+            .unwrap();
+        let got = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            got.request.items,
+            [readable_str.as_str(), "totaldrop:7-abandon-ability"]
+        );
+        assert!(!got.request.unreadable_in_flatpak);
+        assert_eq!(
+            got.request.args(),
+            [readable_str.as_str(), "totaldrop:7-abandon-ability"]
+        );
+    }
+
+    /// Folders bubblewrap synthesizes on its own tmpfs (`~`, `~/Downloads`)
+    /// exist inside the sandbox as empty stubs, not the host's folders:
+    /// `filter_for_window` flags them as unreadable via
+    /// `totaldrop_core::sandbox::from_host` (full mountinfo table tests live
+    /// in `totaldrop_core::sandbox::tests`).
+    #[test]
+    fn flatpak_tmpfs_folders_are_flagged_as_unreadable() {
+        let d = tmp();
+        let canon = std::fs::canonicalize(&d).unwrap();
+        let stub_table = format!("1 0 0:1 / {} rw - tmpfs tmpfs rw\n", canon.display());
+        let r = Request {
+            items: vec![d.display().to_string()],
+            screen: None,
+            unreadable_in_flatpak: false,
+        };
+        let filtered = filter_for_window(r, Package::Flatpak, Some(&stub_table));
+        assert!(filtered.items.is_empty());
+        assert!(filtered.unreadable_in_flatpak);
+    }
+
+    /// `readable_in_sandbox` opens with `O_NONBLOCK` and checks `metadata` on
+    /// the opened handle, so a named pipe (FIFO) with no writer (or swapped in
+    /// after a stat) is dropped at once without blocking (even under `uid 0`
+    /// in the CI container); also checks [`Request::args`] order when both
+    /// `unreadable_in_flatpak` and `screen` are set.
+    #[test]
+    fn special_files_do_not_block_and_args_keep_screen() {
+        let d = tmp();
+        let fifo = d.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let r = Request {
+            items: vec![fifo.display().to_string()],
+            screen: Some("send".into()),
+            unreadable_in_flatpak: false,
+        };
+        // Use a detached OS thread + mpsc deadline rather than a Tokio
+        // blocking task so a regression fails with the message instead of
+        // hanging runtime drop.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(filter_for_window(r, Package::Flatpak, None));
+        });
+        let filtered = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("checking a FIFO does not block");
+
+        assert!(filtered.items.is_empty());
+        assert!(filtered.unreadable_in_flatpak);
+        assert_eq!(filtered.args(), [FLATPAK_UNREADABLE_ARG, "--screen=send"]);
+
+        let with_item = Request {
+            items: vec!["/ok.txt".into()],
+            screen: Some("send".into()),
+            unreadable_in_flatpak: true,
+        };
+        assert_eq!(
+            with_item.args(),
+            ["/ok.txt", FLATPAK_UNREADABLE_ARG, "--screen=send"]
+        );
+    }
+
+    /// Path-carrying Flatpak probes serialize in arrival order on the worker,
+    /// while non-probing calls (`Activate`, `ActivateAction`, pathless `Open`)
+    /// bypass an in-flight probe so a stalled mount cannot wedge window raise
+    /// (#357).
+    #[test]
+    fn delivery_queue_serializes_probes_and_unblocks_non_probe_calls() {
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let queue = DeliveryQueue::with_filter(
+            move |o| {
+                let _ = delivered_tx.send(o);
+            },
+            move |mut req, _| {
+                if req.items.iter().any(|i| i == "/slow") {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    req.items.clear();
+                    req.unreadable_in_flatpak = true;
+                }
+                req
+            },
+        );
+
+        let first_probe = Opened {
+            request: Request {
+                items: vec!["/slow".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("t1".into()),
+        };
+        let second_probe = Opened {
+            request: Request {
+                items: vec!["/fast.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("t2".into()),
+        };
+        let activate = Opened {
+            request: Request::default(),
+            token: Some("t-raise".into()),
+        };
+        let settings = Opened {
+            request: Request {
+                items: Vec::new(),
+                screen: Some("settings".into()),
+                unreadable_in_flatpak: false,
+            },
+            token: Some("t-settings".into()),
+        };
+
+        assert!(queue.enqueue(first_probe, Some(Package::Flatpak)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker enters slow filter");
+        assert!(queue.enqueue(second_probe.clone(), Some(Package::Flatpak)));
+        // Second path probe waits behind the first.
+        assert!(delivered_rx.try_recv().is_err());
+
+        // Non-probing calls bypass the stalled probe immediately.
+        assert!(queue.enqueue(activate.clone(), None));
+        assert!(queue.enqueue(settings.clone(), None));
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            activate
+        );
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            settings
+        );
+        assert!(delivered_rx.try_recv().is_err());
+
+        // Once the stalled probe finishes, the two path probes drain in order.
+        release_tx.send(()).unwrap();
+        let got1 = delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let got2 = delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(got1.request.items.is_empty());
+        assert!(got1.request.unreadable_in_flatpak);
+        assert_eq!(got1.token.as_deref(), Some("t1"));
+        assert_eq!(got2, second_probe);
+    }
+
+    /// When a stalled mount blocks the worker, `enqueue` caps pending path
+    /// probes at `MAX_PENDING` without blocking or spawning unbounded threads,
+    /// `enqueue_open` still raises the window with the activation token on
+    /// overflow, non-probing calls deliver immediately, and `start_args_with`
+    /// falls back to the unfiltered arguments instead of dropping first-launch
+    /// paths (#357).
+    #[test]
+    fn delivery_queue_bounds_pending_probes_and_start_args_falls_back() {
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (filtered_tx, filtered_rx) = std::sync::mpsc::channel();
+        let queue = DeliveryQueue::with_filter(
+            move |o| {
+                let _ = delivered_tx.send(o);
+            },
+            move |req, _| {
+                if req.items.iter().any(|i| i == "/stalled") {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let _ = filtered_tx.send(());
+                req
+            },
+        );
+
+        let blocked = Opened {
+            request: Request {
+                items: vec!["/stalled".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: None,
+        };
+        assert!(queue.enqueue(blocked, Some(Package::Flatpak)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker enters stalled filter");
+
+        for i in 0..MAX_PENDING {
+            let job = Opened {
+                request: Request {
+                    items: vec![format!("/queued-{i}.pdf")],
+                    screen: None,
+                    unreadable_in_flatpak: false,
+                },
+                token: None,
+            };
+            assert!(
+                queue.enqueue(job, Some(Package::Flatpak)),
+                "slot {i} fits in bounded probe queue"
+            );
+        }
+        let overflow = Opened {
+            request: Request {
+                items: vec!["/overflow.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("overflow-raise".into()),
+        };
+        assert!(
+            !queue.enqueue(overflow.clone(), Some(Package::Flatpak)),
+            "probe queue drops overflow without blocking once full"
+        );
+        // D-Bus Open still delivers an empty raise-only request with the token.
+        queue.enqueue_open(overflow, Package::Flatpak);
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Opened {
+                request: Request::default(),
+                token: Some("overflow-raise".into()),
+            }
+        );
+
+        // Mixed Open with non-link items retains them in order, screen, and
+        // token while dropping only the unprobed local paths on overflow.
+        let mixed_overflow = Opened {
+            request: Request {
+                items: vec![
+                    "not-a-link".into(),
+                    "/overflow.pdf".into(),
+                    "also-not-a-link".into(),
+                ],
+                screen: Some("receive".into()),
+                unreadable_in_flatpak: false,
+            },
+            token: Some("mixed-overflow".into()),
+        };
+        queue.enqueue_open(mixed_overflow, Package::Flatpak);
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Opened {
+                request: Request {
+                    items: vec!["not-a-link".into(), "also-not-a-link".into()],
+                    screen: Some("receive".into()),
+                    unreadable_in_flatpak: false,
+                },
+                token: Some("mixed-overflow".into()),
+            }
+        );
+
+        // Mixed Open carrying a valid TotalDrop receive link bypasses the
+        // stalled/full probe queue entirely because Receive takes precedence.
+        let mixed_link = Opened {
+            request: Request {
+                items: vec![
+                    "totaldrop://r/12-zoo-zone-able".into(),
+                    "/overflow.pdf".into(),
+                    "7-abandon-ability".into(),
+                ],
+                screen: Some("receive".into()),
+                unreadable_in_flatpak: false,
+            },
+            token: Some("mixed-link".into()),
+        };
+        queue.enqueue_open(mixed_link.clone(), Package::Flatpak);
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            mixed_link
+        );
+
+        // Even with the probe queue completely full, Activate still delivers.
+        let raise = Opened {
+            request: Request::default(),
+            token: Some("raise".into()),
+        };
+        assert!(queue.enqueue(raise.clone(), None));
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            raise
+        );
+
+        // And start_args_with falls back to unfiltered args when enqueue rejects.
+        let first_launch = Request {
+            items: vec!["/first-launch.pdf".into()],
+            screen: Some("send".into()),
+            unreadable_in_flatpak: false,
+        };
+        assert_eq!(
+            start_args_with(first_launch, Package::Flatpak, &queue),
+            ["/first-launch.pdf", "--screen=send"]
+        );
+
+        // Queued path-only probes from before `mixed_link` are filtered and
+        // dropped instead of covering the newer Receive screen; a fresh probe
+        // queued afterwards still delivers.
+        release_tx.send(()).unwrap();
+        for _ in 0..=MAX_PENDING {
+            filtered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("queued probes drain through filter once worker unblocks");
+        }
+        let after_link = Opened {
+            request: Request {
+                items: vec!["/after-link.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("after-link".into()),
+        };
+        assert!(queue.enqueue(after_link.clone(), Some(Package::Flatpak)));
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            after_link
+        );
+        assert!(delivered_rx.try_recv().is_err());
+    }
+
+    /// A stalled path-only probe queued before a mixed Receive-link `Open`
+    /// must not deliver over the Receive screen once the probe finishes; a
+    /// path-only probe queued after the Receive link still delivers (#357).
+    #[test]
+    fn delivery_queue_drops_stale_probes_after_receive_link() {
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (filtered_tx, filtered_rx) = std::sync::mpsc::channel();
+        let queue = DeliveryQueue::with_filter(
+            move |o| {
+                let _ = delivered_tx.send(o);
+            },
+            move |req, _| {
+                if req.items.iter().any(|i| i == "/stalled.pdf") {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let _ = filtered_tx.send(());
+                req
+            },
+        );
+
+        let stalled = Opened {
+            request: Request {
+                items: vec!["/stalled.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("stale-1".into()),
+        };
+        let queued = Opened {
+            request: Request {
+                items: vec!["/queued.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("stale-2".into()),
+        };
+        let receive_link = Opened {
+            request: Request {
+                items: vec![
+                    "totaldrop://r/12-zoo-zone-able".into(),
+                    "/ignored.pdf".into(),
+                ],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("receive".into()),
+        };
+        let fresh = Opened {
+            request: Request {
+                items: vec!["/fresh.pdf".into()],
+                screen: None,
+                unreadable_in_flatpak: false,
+            },
+            token: Some("fresh".into()),
+        };
+
+        assert!(queue.enqueue(stalled, Some(Package::Flatpak)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker enters stalled filter");
+        assert!(queue.enqueue(queued, Some(Package::Flatpak)));
+
+        queue.enqueue_open(receive_link.clone(), Package::Flatpak);
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            receive_link
+        );
+
+        release_tx.send(()).unwrap();
+        for _ in 0..2 {
+            filtered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stale probes finish filtering");
+        }
+        assert!(queue.enqueue(fresh.clone(), Some(Package::Flatpak)));
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            fresh
+        );
+        assert!(delivered_rx.try_recv().is_err());
+    }
+
+    /// First-launch Flatpak paths are filtered off the GUI thread and
+    /// delivered through the hand-off worker; non-Flatpak launches and
+    /// pathless launches return straight away without probing the filesystem
+    /// (#357).
+    #[test]
+    fn start_args_offloads_flatpak_paths_and_returns_other_launches_directly() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queue = DeliveryQueue::new(move |o| {
+            let _ = tx.send(o);
+        });
+
+        let sys = Request {
+            items: vec!["/nonexistent/file.pdf".into()],
+            screen: None,
+            unreadable_in_flatpak: false,
+        };
+        assert_eq!(
+            start_args_with(sys, Package::System, &queue),
+            ["/nonexistent/file.pdf"]
+        );
+        assert!(rx.try_recv().is_err());
+
+        let settings = Request {
+            items: Vec::new(),
+            screen: Some("settings".into()),
+            unreadable_in_flatpak: false,
+        };
+        assert_eq!(
+            start_args_with(settings, Package::Flatpak, &queue),
+            ["--screen=settings"]
+        );
+        assert!(rx.try_recv().is_err());
+
+        let d = tmp();
+        let missing = d.join("not-in-sandbox.pdf").display().to_string();
+        let flatpak = Request {
+            items: vec![missing],
+            screen: Some("send".into()),
+            unreadable_in_flatpak: false,
+        };
+        assert!(start_args_with(flatpak, Package::Flatpak, &queue).is_empty());
+        let delivered = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("off-thread first-launch filter delivers result");
+        assert_eq!(delivered.token, None);
+        assert!(delivered.request.items.is_empty());
+        assert!(delivered.request.unreadable_in_flatpak);
+        assert_eq!(
+            delivered.request.args(),
+            [FLATPAK_UNREADABLE_ARG, "--screen=send"]
+        );
+    }
+
+    /// `MAX_ARGS` and `SendPage.qml`'s `maxPendingFiles` stay in lockstep
+    /// (#357).
+    #[test]
+    fn max_args_matches_send_page_max_pending_files() {
+        let send_page = include_str!("../qml/SendPage.qml");
+        let expected = format!("readonly property int maxPendingFiles: {MAX_ARGS}");
+        assert!(
+            send_page.contains(&expected),
+            "SendPage.qml must define `{expected}`"
+        );
     }
 }
