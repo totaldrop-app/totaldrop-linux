@@ -16,6 +16,7 @@ mod instance;
 mod quit;
 mod runtime;
 mod settings;
+mod shortcuts;
 mod sleep;
 mod theme;
 
@@ -188,8 +189,9 @@ fn main() {
     QQuickStyle::set_fallback_style(&QString::from("Fusion"));
     bridge::surface::use_true_colour();
 
-    // Snapshot every environment variable read by Rust theme/host helpers while
-    // still single-threaded, before RUNTIME or Qt spawn worker threads.
+    // Snapshot every environment variable read by Rust code (theme, settings,
+    // downloads, l10n) while still single-threaded, before RUNTIME or Qt
+    // spawn worker threads (#770).
     theme::host::init_env();
     let _ = bridge::texts::strings();
 

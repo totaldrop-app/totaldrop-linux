@@ -36,6 +36,17 @@ pub const PATH: &str = "/v0/relay";
 
 /// How long the WebSocket handshake, signing in and every write may take.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause after a transient `accept()` or `recv_from()` error to avoid a busy loop.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Time to let the writer task send its RFC 6455 Close frame after `leave()`.
+const CLOSE_FLUSH: Duration = Duration::from_millis(500);
+
+/// Parse `/v0/relay/<key A>-<key B>` strictly during the WebSocket handshake (#768).
+fn parse_relay_path(path: &str) -> Option<Pair> {
+    path.strip_prefix(PATH)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(wire::parse_pair_name)
+}
 
 /// Limits. The defaults suit one small server.
 #[derive(Debug, Clone)]
@@ -63,12 +74,54 @@ impl Default for Config {
             max_clients: 2_000,
             max_pairs: 100_000,
             rate: 8 * 1024 * 1024,
+            // Self-hosted relays keep the generous 32 GiB / 6 h default
+            // (ADR 0027's 2 GiB / 2 h cap applies to hosted relay.totaldrop.app;
+            // operators can override via SESSION_BYTES / SESSION_TIME_MS,
+            // matching server/relay-worker).
             session_bytes: 32 * 1024 * 1024 * 1024,
             session_time: Duration::from_secs(6 * 60 * 60),
             idle: Duration::from_secs(60),
             queue: 1_024,
         }
     }
+}
+
+/// Upper bound on `SESSION_TIME_MS` overrides (365 days) so
+/// `Instant::checked_add(cfg.session_time)` can never overflow on any platform
+/// and silently reject all incoming sessions.
+const MAX_SESSION_TIME_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+impl Config {
+    /// Default limits with optional `SESSION_BYTES` (bytes) and
+    /// `SESSION_TIME_MS` (milliseconds, capped at 365 days) overrides from the
+    /// process environment (ADR 0027, matching `server/relay-worker`). Missing,
+    /// zero, out-of-range, or invalid values keep the defaults.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    fn from_env_with(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(bytes) = get("SESSION_BYTES").and_then(|v| parse_positive_u64(&v)) {
+            cfg.session_bytes = bytes;
+        }
+        if let Some(ms) = get("SESSION_TIME_MS")
+            .and_then(|v| parse_positive_u64(&v))
+            .filter(|&ms| ms <= MAX_SESSION_TIME_MS)
+        {
+            cfg.session_time = Duration::from_millis(ms);
+        }
+        cfg
+    }
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 type Outbox = mpsc::Sender<Vec<u8>>;
@@ -323,6 +376,7 @@ impl Relay {
         let mut buf = [0u8; 548];
         loop {
             let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             };
             if let Some(id) = buf.get(..n).and_then(wire::parse_stun_request) {
@@ -341,6 +395,7 @@ impl Relay {
     async fn accept_loop(self, listener: TcpListener) {
         loop {
             let Ok((stream, _addr)) = listener.accept().await else {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             };
             self.accepted
@@ -365,10 +420,24 @@ impl Relay {
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(wire::MAX_MESSAGE);
         ws_config.max_frame_size = Some(wire::MAX_MESSAGE);
-        let mut path = String::new();
+        let mut pair: Option<Pair> = None;
         let callback = |req: &Request, resp: Response| {
-            path = req.uri().path().to_owned();
-            refuse_browsers(req, resp)
+            let resp = refuse_browsers(req, resp)?;
+            // `/v0/relay/<pair>` names the only two keys that may sign in here,
+            // and the only two that datagrams may pass between (as on the
+            // Cloudflare relay). Any other path is refused before upgrading (#768).
+            match parse_relay_path(req.uri().path()) {
+                Some(p) => {
+                    pair = Some(p);
+                    Ok(resp)
+                }
+                None => {
+                    let mut not_found = ErrorResponse::new(Some("not found\n".to_owned()));
+                    *not_found.status_mut() =
+                        tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND;
+                    Err(not_found)
+                }
+            }
         };
         let Ok(Ok(mut ws)) = tokio::time::timeout(
             IO_TIMEOUT,
@@ -378,14 +447,7 @@ impl Relay {
         else {
             return;
         };
-        // `/v0/relay/<pair>` names the only two keys that may sign in here,
-        // and the only two that datagrams may pass between (as on the
-        // Cloudflare relay). Any other path is refused.
-        let Some(pair) = path
-            .strip_prefix(PATH)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .and_then(wire::parse_pair_name)
-        else {
+        let Some(pair) = pair else {
             return;
         };
 
@@ -537,7 +599,7 @@ impl Relay {
         }
 
         let (mut sink, mut source) = ws.split();
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             while let Some(frame) = inbox.recv().await {
                 let sent =
                     tokio::time::timeout(IO_TIMEOUT, sink.send(Message::Binary(frame.into())))
@@ -546,15 +608,17 @@ impl Relay {
                     break;
                 }
             }
-            let _ = tokio::time::timeout(IO_TIMEOUT, sink.close()).await;
+            let _ = tokio::time::timeout(CLOSE_FLUSH, sink.close()).await;
         });
 
         // Idle time counts from the last datagram: pings keep TCP alive but
         // do not keep a connection that carries nothing.
         let mut last_data = Instant::now();
         let mut budget = Budget::new(self.config.rate);
+        let mut writer_done = false;
         loop {
             if writer.is_finished() {
+                writer_done = true;
                 break;
             }
             let now = Instant::now();
@@ -575,6 +639,10 @@ impl Relay {
             let wait = until_end.min(until_idle);
             let next = tokio::select! {
                 () = end.notified() => break,
+                _ = &mut writer => {
+                    writer_done = true;
+                    break;
+                }
                 next = tokio::time::timeout(wait, source.next()) => match next {
                     Ok(Some(Ok(m))) => m,
                     _ => break,
@@ -619,8 +687,16 @@ impl Relay {
                 }
             }
         }
-        writer.abort();
+        // Drop our `outbox` from `clients` first so `inbox` closes and `writer`
+        // can send its WebSocket Close frame before exiting (#768).
         self.leave(&key, id).await;
+        if !writer_done
+            && tokio::time::timeout(CLOSE_FLUSH, &mut writer)
+                .await
+                .is_err()
+        {
+            writer.abort();
+        }
     }
 
     /// Charge `size` bytes to `ptag`/`pair_gen` and resolve `to`'s outbox
@@ -1198,10 +1274,10 @@ mod tests {
     #[tokio::test]
     async fn a_key_cannot_switch_to_another_pair_before_expiry() {
         let config = Config {
-            session_time: Duration::from_millis(500),
+            session_time: Duration::from_secs(10),
             ..Config::default()
         };
-        let (url, _stun, _relay, _task) = spawn_local(config).await.unwrap();
+        let (url, _stun, relay, _task) = spawn_local(config).await.unwrap();
         let (ka, a) = keypair();
         let (_kb, b) = keypair();
         let (_kc, c) = keypair();
@@ -1210,7 +1286,15 @@ mod tests {
 
         let mut wa = sign_in(&ab, &ka, &a).await.unwrap();
         wa.close(None).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let deadline = Instant::now().checked_add(Duration::from_secs(1)).unwrap();
+        while relay.client_count().await > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            relay.client_count().await,
+            0,
+            "relay did not observe disconnect before deadline"
+        );
         assert!(
             sign_in(&ac, &ka, &a).await.is_none(),
             "key must stay bound to its first pair until the window expires"
@@ -1398,6 +1482,77 @@ mod tests {
         assert!(
             sign_in(&cd, &kc, &c).await.is_some(),
             "new pair must succeed once an inactive slot can be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_path_returns_http_404_before_upgrade() {
+        let (url, _stun, _relay, _task) = spawn_local(Config::default()).await.unwrap();
+        let err = tokio_tungstenite::connect_async(&url).await.unwrap_err();
+        assert!(
+            matches!(err, tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status() == 404),
+            "expected HTTP 404 on plain relay path, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_departure_sends_clean_websocket_close_frame() {
+        let (url, _stun, _relay, _task) = spawn_local(Config::default()).await.unwrap();
+        let (ka, a) = keypair();
+        let (kb, b) = keypair();
+        let ab = format!("{url}/{}", wire::pair_name(&a, &b));
+        let wa = sign_in(&ab, &ka, &a).await.unwrap();
+        let mut wb = sign_in(&ab, &kb, &b).await.unwrap();
+
+        drop(wa);
+        let got = tokio::time::timeout(Duration::from_secs(2), wb.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Some(Ok(Message::Close(_)))),
+            "expected RFC 6455 Close frame when peer leaves, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn config_defaults_and_env_overrides() {
+        let def = Config::default();
+        assert_eq!(def.session_bytes, 32 * 1024 * 1024 * 1024);
+        assert_eq!(def.session_time, Duration::from_secs(6 * 60 * 60));
+
+        let custom = Config::from_env_with(|k| match k {
+            "SESSION_BYTES" => Some("4294967296".into()),
+            "SESSION_TIME_MS" => Some(" 14400000 ".into()),
+            _ => None,
+        });
+        assert_eq!(custom.session_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(custom.session_time, Duration::from_secs(4 * 60 * 60));
+
+        for bad in ["", "  ", "0", "-5", "1.5", "2GiB", "999999999999999999999"] {
+            let fallback = Config::from_env_with(|_| Some(bad.into()));
+            assert_eq!(fallback.session_bytes, def.session_bytes, "bytes: {bad}");
+            assert_eq!(fallback.session_time, def.session_time, "time: {bad}");
+        }
+
+        // Values above MAX_SESSION_TIME_MS (including u64::MAX) fall back to
+        // the default so Instant::checked_add can never overflow and silently
+        // reject all sessions.
+        for huge_ms in [u64::MAX.to_string(), (MAX_SESSION_TIME_MS + 1).to_string()] {
+            let fallback =
+                Config::from_env_with(|k| (k == "SESSION_TIME_MS").then(|| huge_ms.clone()));
+            assert_eq!(fallback.session_time, def.session_time, "time: {huge_ms}");
+        }
+        let max_valid = Config::from_env_with(|k| {
+            (k == "SESSION_TIME_MS").then(|| MAX_SESSION_TIME_MS.to_string())
+        });
+        assert_eq!(
+            max_valid.session_time,
+            Duration::from_millis(MAX_SESSION_TIME_MS)
+        );
+        assert!(
+            tokio::time::Instant::now()
+                .checked_add(max_valid.session_time)
+                .is_some()
         );
     }
 }

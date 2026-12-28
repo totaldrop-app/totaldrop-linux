@@ -69,6 +69,12 @@ This package contains the desktop app, which follows the desktop's theme
 # packaging/check-versions.sh). %check sets it too, so its tests build the
 # same Qt resources as the package.
 export CXX_QT_AUTORCC_OPTIONS=--format-version:1:--no-zstd
+if [ "${TOTALDROP_CARGO_CONFIG_RELRO:-0}" != "1" ]; then
+  case " ${RUSTFLAGS:-} " in
+    *" -C link-arg=-Wl,-z,relro,-z,now "*) ;;
+    *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,relro,-z,now" ;;
+  esac
+fi
 %if 0%{?totaldrop_cross}
 unset PKG_CONFIG_PATH
 export QMAKE=/usr/local/bin/cross-qmake6
@@ -113,6 +119,12 @@ packaging/linux/install.sh %{buildroot} %{_prefix} target/release
 
 %check
 export CXX_QT_AUTORCC_OPTIONS=--format-version:1:--no-zstd
+if [ "${TOTALDROP_CARGO_CONFIG_RELRO:-0}" != "1" ]; then
+  case " ${RUSTFLAGS:-} " in
+    *" -C link-arg=-Wl,-z,relro,-z,now "*) ;;
+    *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,relro,-z,now" ;;
+  esac
+fi
 desktop-file-validate %{buildroot}%{_datadir}/applications/app.totaldrop.TotalDrop.desktop
 appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/app.totaldrop.TotalDrop.metainfo.xml
 %if !0%{?totaldrop_cross}

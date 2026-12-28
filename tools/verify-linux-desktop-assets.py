@@ -20,6 +20,7 @@ Validates:
 
 from __future__ import annotations
 
+import re
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -61,15 +62,16 @@ def main() -> int:
             fail(f"{rel_recipe}: version {data['version']!r} != {app_version!r}")
         if app_version not in data["artifact_name"]:
             fail(f"{rel_recipe}: artifact_name {data['artifact_name']!r} missing {app_version!r}")
-        if data["runner"] not in ("ubuntu-latest", "ubuntu-24.04-arm"):
-            fail(f"{rel_recipe}: unexpected Linux runner {data['runner']!r}")
+        expected_runner = "ubuntu-24.04-arm" if data["arch"] == "arm64" else "ubuntu-24.04"
+        if data["runner"] != expected_runner:
+            fail(f"{rel_recipe}: unexpected Linux runner {data['runner']!r} for arch {data['arch']!r} (expected {expected_runner!r})")
 
         wf_rel = data["workflow"]
         wf_path = REPO_ROOT / wf_rel
         if not wf_path.is_file():
             fail(f"missing workflow {wf_rel}")
         wf_text = wf_path.read_text(encoding="utf-8")
-        if f"runs-on: {data['runner']}" not in wf_text:
+        if not re.search(rf"^\s*runs-on:\s*{re.escape(data['runner'])}\s*$", wf_text, re.MULTILINE):
             fail(f"{wf_rel}: runs-on does not match RECIPE runner {data['runner']!r}")
         if data["artifact_name"] not in wf_text:
             fail(f"{wf_rel}: missing artifact_name {data['artifact_name']!r}")

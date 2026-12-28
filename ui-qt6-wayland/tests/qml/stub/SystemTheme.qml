@@ -4,7 +4,7 @@
 pragma Singleton
 import QtQuick
 
-// Stand-in for the Rust SystemTheme singleton (linux/src/bridge/theme.rs),
+// Stand-in for the Rust SystemTheme singleton (ui-qt6-wayland/src/bridge/theme.rs),
 // read directly by PrimaryButton.qml.
 QtObject {
     readonly property string source: "system"
@@ -24,4 +24,10 @@ QtObject {
     readonly property bool reducedMotion: true
     readonly property string iconSuffix: ""
     readonly property string controlStyle: ""
+    function hcBackground(w, b, wt, pt, r, a, ht) { return w }
+    function hcRaised(w, b, wt, pt, r, a, ht) { return b }
+    function hcInk(w, b, wt, pt, r, a, ht) { return wt }
+    function hcMuted(w, b, wt, pt, r, a, ht) { return pt }
+    function hcRule(w, b, wt, pt, r, a, ht) { return r }
+    function hcAccentText(w, b, wt, pt, r, a, ht) { return ht }
 }

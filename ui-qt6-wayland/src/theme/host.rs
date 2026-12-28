@@ -51,6 +51,8 @@ pub struct Env {
     pub data_dir: Option<PathBuf>,
     /// `dirs::state_dir()`.
     pub state_dir: Option<PathBuf>,
+    /// `dirs::download_dir()`.
+    pub download_dir: Option<PathBuf>,
     /// Whether `SNAP` is present.
     pub is_snap: bool,
     /// `SNAP_REAL_HOME` when inside Snap.
@@ -83,6 +85,7 @@ impl Env {
             config_dir: dirs::config_dir(),
             data_dir: dirs::data_dir(),
             state_dir: dirs::state_dir(),
+            download_dir: dirs::download_dir(),
             is_snap,
             snap_real_home,
             niri_socket: std::env::var_os("NIRI_SOCKET"),
@@ -144,6 +147,18 @@ fn resolve_host_home(
 /// The person's home directory, from the startup snapshot.
 pub fn home_dir() -> Option<PathBuf> {
     env().home_dir.clone()
+}
+
+/// The app's own XDG configuration directory (`dirs::config_dir()`), from the
+/// startup snapshot.
+pub fn app_config_dir() -> Option<PathBuf> {
+    env().config_dir.clone()
+}
+
+/// The person's XDG downloads directory (`dirs::download_dir()`), from the
+/// startup snapshot.
+pub fn download_dir() -> Option<PathBuf> {
+    env().download_dir.clone()
 }
 
 /// The desktop's configuration folder, usually `~/.config`.

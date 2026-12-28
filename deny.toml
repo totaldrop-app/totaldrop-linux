@@ -6,9 +6,8 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# No advisory is ignored. An ignore needs a reason and the condition for
-# removing it, and osv-scanner.toml (OpenSSF Scorecard) must list the same
-# advisories; CI checks that the two agree (tools/check-advisory-ignores.sh).
+# No advisory is ignored. Every temporary ignore requires a written rationale
+# and removal condition in the pull request.
 ignore = []
 
 [licenses]

@@ -28,7 +28,7 @@ tar -C "$root" --exclude=./target --exclude=./dist --exclude=./.git \
 gzip -n "$work/$src.tar"
 
 docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" \
-  -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e SOURCE_DATE_EPOCH \
+  -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e SOURCE_DATE_EPOCH -e TOTALDROP_CARGO_CONFIG_RELRO=1 \
   -e "TD_SRC=$src" -v "$work:/w" "$image" sh -ec '
   cd /w && tar xzf "$TD_SRC.tar.gz" && cd "$TD_SRC"
   cp -r packaging-common/debian debian

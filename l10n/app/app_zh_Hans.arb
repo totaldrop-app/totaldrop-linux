@@ -155,6 +155,7 @@
   "metainfoOnePackage": "请一次只使用一个 Linux 软件包。Flatpak 与 .pkg、.deb 或 .rpm 软件包使用同一个名称，因此当其中一个已打开时，启动另一个只会把已打开的窗口带到前台，而不会再打开一个窗口。",
   "otherPackageFlatpak": "TotalDrop 已从 Flatpak 打开，因此已将该窗口带到前台。请一次只使用一个软件包：要打开这个，请先退出那个窗口。",
   "otherPackageSystem": "TotalDrop 已从 .pkg、.deb 或 .rpm 软件包打开，因此已将该窗口带到前台。请一次只使用一个软件包：要打开这个，请先退出那个窗口。",
+  "sendFlatpakUnreadable": "无法从 Flatpak 读取某些项目。请通过“添加文件”选择它们，或关闭此窗口后重试。",
   "sendText": "发送文本",
   "sendTextHint": "输入或粘贴要发送的文本",
   "sendTextTooLong": "文本最多 {size}。更长的文本请作为文件发送。",
@@ -168,6 +169,7 @@
   "receiveTextHidden": "文本中含有隐藏字符，显示为 U+…。复制时得到的是与收到时完全相同的文本。",
   "sendTextHidden": "文本中含有隐藏字符，例如方向标记。它们会随文本一起发送。",
   "sendClipboardKept": "已输入的文本保持不变，未使用剪贴板。",
+  "sendClipboardFilesKept": "已选的文件保持不变，未使用剪贴板。",
   "sendTextShortened": "只显示文本的开头，发送的是全文。",
   "receiveTextShortened": "只显示文本的开头。“复制文本”会复制全文。",
   "copyText": "复制文本",
@@ -196,5 +198,12 @@
   "openLinkTitle": "打开此链接？",
   "openLinkBody": "下方地址将在浏览器中打开。",
   "openLinkConfirm": "打开",
-  "openLinkFailed": "此设备上没有应用可以打开该链接。"
+  "openLinkFailed": "此设备上没有应用可以打开该链接。",
+  "settingsShortcut": "键盘快捷键",
+  "settingsShortcutBody": "在任何位置打开 TotalDrop，剪贴板中的文字已准备好发送。在你创建代码前不会发送任何内容。",
+  "settingsShortcutUnset": "未设置",
+  "settingsShortcutSet": "设置快捷键",
+  "settingsShortcutChange": "更改快捷键",
+  "settingsShortcutManual": "当前桌面不支持在此处设置应用快捷键。请在桌面或窗口管理器设置中将按键绑定到：",
+  "errorRelayLimitExceeded": "此次传输超出了托管中继的大小限制。请关闭隐私模式以进行直连传输，或使用自建中继。"
 }

@@ -155,6 +155,7 @@
   "metainfoOnePackage": "Usa un solo pacchetto Linux alla volta. Il Flatpak e il pacchetto .pkg, .deb o .rpm condividono un nome, quindi mentre uno è aperto, avviare l'altro porta in primo piano la finestra aperta invece di aprirne una seconda.",
   "otherPackageFlatpak": "TotalDrop è già aperto dal Flatpak, quindi quella finestra è stata portata in primo piano. Usa un solo pacchetto alla volta: chiudi quella finestra per aprire questo.",
   "otherPackageSystem": "TotalDrop è già aperto dal pacchetto .pkg, .deb o .rpm, quindi quella finestra è stata portata in primo piano. Usa un solo pacchetto alla volta: chiudi quella finestra per aprire questo.",
+  "sendFlatpakUnreadable": "Alcuni elementi non possono essere letti dal Flatpak. Sceglili con Aggiungi file, oppure chiudi questa finestra e riprova.",
   "sendText": "Invia testo",
   "sendTextHint": "Scrivi o incolla il testo da inviare",
   "sendTextTooLong": "Un testo può occupare al massimo {size}. Invia un testo più lungo come file.",
@@ -168,6 +169,7 @@
   "receiveTextHidden": "Il testo contiene caratteri nascosti, mostrati come U+…. Copiandolo ottieni il testo esattamente come è arrivato.",
   "sendTextHidden": "Il testo contiene caratteri nascosti, come i segni di direzione. Vengono inviati insieme al testo.",
   "sendClipboardKept": "Il testo già scritto è stato mantenuto; gli appunti non sono stati usati.",
+  "sendClipboardFilesKept": "I file già selezionati sono stati mantenuti; gli appunti non sono stati usati.",
   "sendTextShortened": "Viene mostrato solo l’inizio del testo; viene inviato per intero.",
   "receiveTextShortened": "Viene mostrato solo l’inizio del testo. Copia testo lo copia per intero.",
   "copyText": "Copia testo",
@@ -196,5 +198,12 @@
   "openLinkTitle": "Aprire questo link?",
   "openLinkBody": "L'indirizzo qui sotto si aprirà nel browser.",
   "openLinkConfirm": "Apri",
-  "openLinkFailed": "Nessuna app su questo dispositivo ha potuto aprire il link."
+  "openLinkFailed": "Nessuna app su questo dispositivo ha potuto aprire il link.",
+  "settingsShortcut": "Scorciatoia da tastiera",
+  "settingsShortcutBody": "Apri TotalDrop da qualsiasi punto con il testo degli appunti pronto da inviare. Non viene inviato nulla finché non crei un codice.",
+  "settingsShortcutUnset": "Non impostata",
+  "settingsShortcutSet": "Imposta scorciatoia",
+  "settingsShortcutChange": "Cambia scorciatoia",
+  "settingsShortcutManual": "Questo desktop non imposta da qui le scorciatoie delle applicazioni. Associa un tasto nelle impostazioni del desktop o del gestore di finestre a:",
+  "errorRelayLimitExceeded": "Questo trasferimento supera il limite di dimensione del relay ospitato. Disattiva la modalità privacy per un trasferimento diretto o usa un relay ospitato in proprio."
 }

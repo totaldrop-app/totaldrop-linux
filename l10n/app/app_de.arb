@@ -155,6 +155,7 @@
   "metainfoOnePackage": "Verwenden Sie unter Linux jeweils nur ein Paket. Das Flatpak und das .pkg-, .deb- oder .rpm-Paket teilen sich einen Namen: Ist eines geöffnet, holt der Start des anderen das offene Fenster nach vorn, statt ein zweites zu öffnen.",
   "otherPackageFlatpak": "TotalDrop ist bereits aus dem Flatpak geöffnet, daher wurde das geöffnete Fenster nach vorn geholt. Verwenden Sie jeweils nur ein Paket: Beenden Sie das geöffnete Fenster, um dieses Paket zu öffnen.",
   "otherPackageSystem": "TotalDrop ist bereits aus dem .pkg-, .deb- oder .rpm-Paket geöffnet, daher wurde das geöffnete Fenster nach vorn geholt. Verwenden Sie jeweils nur ein Paket: Beenden Sie das geöffnete Fenster, um dieses Paket zu öffnen.",
+  "sendFlatpakUnreadable": "Einige Elemente können aus dem Flatpak nicht gelesen werden. Wählen Sie sie über Dateien hinzufügen aus, oder schließen Sie dieses Fenster und versuchen Sie es erneut.",
   "sendText": "Text senden",
   "sendTextHint": "Text zum Senden eingeben oder einfügen",
   "sendTextTooLong": "Ein Text darf höchstens {size} groß sein. Senden Sie längere Texte als Datei.",
@@ -168,6 +169,7 @@
   "receiveTextHidden": "Der Text enthält versteckte Zeichen, angezeigt als U+…. Beim Kopieren erhalten Sie den Text genau so, wie er ankam.",
   "sendTextHidden": "Der Text enthält versteckte Zeichen, etwa Richtungszeichen. Sie werden mitgesendet.",
   "sendClipboardKept": "Der bereits eingegebene Text bleibt erhalten; die Zwischenablage wurde nicht verwendet.",
+  "sendClipboardFilesKept": "Die bereits ausgewählten Dateien bleiben erhalten; die Zwischenablage wurde nicht verwendet.",
   "sendTextShortened": "Nur der Anfang des Textes wird angezeigt; gesendet wird der ganze Text.",
   "receiveTextShortened": "Nur der Anfang des Textes wird angezeigt. Text kopieren kopiert den ganzen Text.",
   "copyText": "Text kopieren",
@@ -196,5 +198,12 @@
   "openLinkTitle": "Diesen Link öffnen?",
   "openLinkBody": "Die Adresse unten wird in Ihrem Browser geöffnet.",
   "openLinkConfirm": "Öffnen",
-  "openLinkFailed": "Keine App auf diesem Gerät konnte den Link öffnen."
+  "openLinkFailed": "Keine App auf diesem Gerät konnte den Link öffnen.",
+  "settingsShortcut": "Tastenkürzel",
+  "settingsShortcutBody": "TotalDrop von überall mit dem Text aus der Zwischenablage versandbereit öffnen. Nichts wird gesendet, bevor Sie einen Code erstellen.",
+  "settingsShortcutUnset": "Nicht festgelegt",
+  "settingsShortcutSet": "Tastenkürzel festlegen",
+  "settingsShortcutChange": "Tastenkürzel ändern",
+  "settingsShortcutManual": "Diese Arbeitsumgebung richtet App-Tastenkürzel nicht von hier aus ein. Weisen Sie in den Einstellungen Ihrer Arbeitsumgebung oder Ihres Fenstermanagers diesem Befehl eine Taste zu:",
+  "errorRelayLimitExceeded": "Diese Übertragung überschreitet das Größenlimit des gehosteten Relays. Deaktiviere den Datenschutzmodus für eine direkte Übertragung oder verwende ein selbst gehostetes Relay."
 }

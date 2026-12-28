@@ -135,44 +135,31 @@ pub fn define_colors(css: &str, dark: bool) -> HashMap<String, Colour> {
         }
     }
 
-    // 2-pass / fixed-point forward reference resolution following CSS cascade order.
-    // First converge without taking `var(--name, fallback)` defaults so a forward
-    // declaration (`--a: var(--b, #111); --b: #222;`) resolves to `--b` rather
-    // than prematurely locking onto its fallback; then resolve remaining
-    // fallbacks and any references depending on them.
-    let mut resolved_decls: Vec<Option<Colour>> = vec![None; raw_decls.len()];
-    for allow_fallback in [false, true] {
-        for _ in 0..10 {
-            let mut progressed = false;
-            let mut current_map: HashMap<String, Colour> = HashMap::new();
-            for (i, (name, _)) in raw_decls.iter().enumerate() {
-                if let Some(c) = resolved_decls.get(i).copied().flatten() {
-                    current_map.insert(name.clone(), c);
-                }
-            }
-            for (i, (name, value)) in raw_decls.iter().enumerate() {
-                if resolved_decls.get(i).copied().flatten().is_some() {
-                    continue;
-                }
-                if let Some(c) =
-                    eval_color_depth(value, &current_map, MAX_EVAL_DEPTH, allow_fallback)
-                {
-                    if let Some(slot) = resolved_decls.get_mut(i) {
-                        *slot = Some(c);
-                    }
-                    current_map.insert(name.clone(), c);
-                    progressed = true;
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
+    // Deduplicate by CSS cascade order (last declaration wins) and resolve
+    // references on demand so forward references, arbitrary alias chains, and
+    // winning-declaration overrides always converge consistently.
+    let mut winning: HashMap<String, String> = HashMap::new();
+    for (name, value) in raw_decls {
+        winning.insert(name, value);
     }
-
+    let mut cache: HashMap<String, Option<Colour>> = HashMap::new();
     let mut out: HashMap<String, Colour> = HashMap::new();
-    for (i, (name, _)) in raw_decls.iter().enumerate() {
-        if let Some(c) = resolved_decls.get(i).copied().flatten() {
+    let mut steps_left = MAX_EVAL_STEPS;
+    for name in winning.keys() {
+        if steps_left == 0 {
+            break;
+        }
+        let mut visiting = HashSet::new();
+        let mut hit_cycle = false;
+        if let Some(c) = resolve_var(
+            name,
+            &winning,
+            &mut cache,
+            &mut visiting,
+            MAX_EVAL_DEPTH,
+            &mut steps_left,
+            &mut hit_cycle,
+        ) {
             out.insert(name.clone(), c);
         }
     }
@@ -289,6 +276,37 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> Rgb {
     )
 }
 
+fn rgb_to_hsl(rgb: Rgb) -> (f64, f64, f64) {
+    let r = f64::from(rgb.0) / 255.0;
+    let g = f64::from(rgb.1) / 255.0;
+    let b = f64::from(rgb.2) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) / 2.0;
+    if d == 0.0 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if max == r {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) * 60.0
+    } else if max == g {
+        ((b - r) / d + 2.0) * 60.0
+    } else {
+        ((r - g) / d + 4.0) * 60.0
+    };
+    (h, s, l)
+}
+
+fn shade_rgb(rgb: Rgb, factor: f64) -> Rgb {
+    let (h, s, l) = rgb_to_hsl(rgb);
+    hsl_to_rgb(h, s, (l * factor.max(0.0)).clamp(0.0, 1.0))
+}
+
 fn parse_angle_deg(s: &str) -> Option<f64> {
     let s = s.trim();
     let v = if let Some(r) = s.strip_suffix("deg") {
@@ -398,13 +416,86 @@ fn rgb_to_oklch(rgb: Rgb) -> (f64, f64, f64) {
 /// Maximum recursive nesting depth for CSS color expressions (`lighter()`,
 /// `color-mix()`, `var()` fallbacks, etc.) so malformed untrusted CSS cannot
 /// overflow the call stack.
-const MAX_EVAL_DEPTH: u8 = 32;
+const MAX_EVAL_DEPTH: u8 = 64;
+/// Total evaluation steps permitted across all CSS declarations in a file so
+/// cyclic `var(--x, var(--x))` fallbacks cannot trigger exponential work.
+const MAX_EVAL_STEPS: usize = 8192;
+
+enum Resolver<'a> {
+    Known(&'a HashMap<String, Colour>),
+    Demand {
+        winning: &'a HashMap<String, String>,
+        cache: &'a mut HashMap<String, Option<Colour>>,
+        visiting: &'a mut HashSet<String>,
+        steps_left: &'a mut usize,
+        hit_cycle: &'a mut bool,
+    },
+}
+
+impl Resolver<'_> {
+    fn get(&mut self, raw_name: &str, depth: u8) -> Option<Colour> {
+        match self {
+            Resolver::Known(known) => known.get(&raw_name.trim().replace('-', "_")).copied(),
+            Resolver::Demand {
+                winning,
+                cache,
+                visiting,
+                steps_left,
+                hit_cycle,
+            } => resolve_var(
+                raw_name, winning, cache, visiting, depth, steps_left, hit_cycle,
+            ),
+        }
+    }
+}
+
+fn resolve_var(
+    raw_name: &str,
+    winning: &HashMap<String, String>,
+    cache: &mut HashMap<String, Option<Colour>>,
+    visiting: &mut HashSet<String>,
+    depth: u8,
+    steps_left: &mut usize,
+    hit_cycle: &mut bool,
+) -> Option<Colour> {
+    if depth == 0 || *steps_left == 0 {
+        *hit_cycle = true;
+        return None;
+    }
+    *steps_left -= 1;
+    let key = raw_name.trim().replace('-', "_");
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    if !visiting.insert(key.clone()) {
+        *hit_cycle = true;
+        return None;
+    }
+    let mut local_cycle = false;
+    let res = winning.get(&key).and_then(|expr| {
+        let mut resolver = Resolver::Demand {
+            winning,
+            cache,
+            visiting,
+            steps_left,
+            hit_cycle: &mut local_cycle,
+        };
+        eval_color_depth(expr, &mut resolver, depth)
+    });
+    visiting.remove(&key);
+    if local_cycle {
+        *hit_cycle = true;
+    }
+    if !local_cycle || res.is_some() {
+        cache.insert(key, res);
+    }
+    res
+}
 
 fn parse_color_and_pct(
     s: &str,
-    known: &HashMap<String, Colour>,
+    resolver: &mut Resolver<'_>,
     depth: u8,
-    allow_fallback: bool,
 ) -> Option<(Colour, Option<f64>)> {
     let s = s.trim();
     if let Some((color_part, pct_part)) = s.rsplit_once(char::is_whitespace)
@@ -412,43 +503,45 @@ fn parse_color_and_pct(
         && let Ok(p) = pct_part.trim_end_matches('%').parse::<f64>()
         && p.is_finite()
         && (0.0..=100.0).contains(&p)
-        && let Some(c) = eval_color_depth(color_part, known, depth, allow_fallback)
+        && let Some(c) = eval_color_depth(color_part, resolver, depth)
     {
         return Some((c, Some(p / 100.0)));
     }
-    eval_color_depth(s, known, depth, allow_fallback).map(|c| (c, None))
+    eval_color_depth(s, resolver, depth).map(|c| (c, None))
 }
 
 /// Evaluate a full CSS Color 4 value or reference expression.
 pub fn eval_color(value: &str, known: &HashMap<String, Colour>) -> Option<Colour> {
-    eval_color_depth(value, known, MAX_EVAL_DEPTH, true)
+    let mut resolver = Resolver::Known(known);
+    eval_color_depth(value, &mut resolver, MAX_EVAL_DEPTH)
 }
 
-fn eval_color_depth(
-    value: &str,
-    known: &HashMap<String, Colour>,
-    depth: u8,
-    allow_fallback: bool,
-) -> Option<Colour> {
+fn eval_color_depth(value: &str, resolver: &mut Resolver<'_>, depth: u8) -> Option<Colour> {
     if depth == 0 {
         return None;
+    }
+    if let Resolver::Demand { steps_left, .. } = resolver {
+        if **steps_left == 0 {
+            return None;
+        }
+        **steps_left -= 1;
     }
     let next_depth = depth - 1;
     let v = value.trim();
 
     // Check `@name` theme reference
     if let Some(name) = v.strip_prefix('@') {
-        return known.get(&name.trim().replace('-', "_")).copied();
+        return resolver.get(name, next_depth);
     }
     // Check `var(--name)` or `var(--name, fallback)`
     if let Some(inner) = v.strip_prefix("var(").and_then(|s| s.strip_suffix(')')) {
         let args = split_func_args(inner);
         let name = args.first()?.trim().strip_prefix("--")?;
-        if let Some(col) = known.get(&name.trim().replace('-', "_")).copied() {
+        if let Some(col) = resolver.get(name, next_depth) {
             return Some(col);
         }
-        if allow_fallback && let Some(fallback) = args.get(1) {
-            return eval_color_depth(fallback, known, next_depth, allow_fallback);
+        if let Some(fallback) = args.get(1) {
+            return eval_color_depth(fallback, resolver, next_depth);
         }
         return None;
     }
@@ -595,7 +688,12 @@ fn eval_color_depth(
             return None;
         };
         let l = parse_pct_or_num(l_str, 1.0)?;
-        let c = c_str.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
+        let c = if c_str.trim().ends_with('%') {
+            parse_pct_or_num(c_str, 1.0)? * 0.4
+        } else {
+            c_str.trim().parse::<f64>().ok().filter(|n| n.is_finite())?
+        }
+        .max(0.0);
         let h = parse_angle_deg(h_str)?;
         let alpha = match alpha_str {
             Some(a) => parse_pct_or_num(a, 1.0)?.clamp(0.0, 1.0),
@@ -613,7 +711,7 @@ fn eval_color_depth(
         if args.len() != 2 {
             return None;
         }
-        let col = eval_color_depth(args.first()?, known, next_depth, allow_fallback)?;
+        let col = eval_color_depth(args.first()?, resolver, next_depth)?;
         let factor = parse_pct_or_num(args.get(1)?, 1.0)?;
         return Some(Colour {
             rgb: col.rgb,
@@ -627,42 +725,33 @@ fn eval_color_depth(
         if args.len() != 2 {
             return None;
         }
-        let col = eval_color_depth(args.first()?, known, next_depth, allow_fallback)?;
+        let col = eval_color_depth(args.first()?, resolver, next_depth)?;
         let factor = args
             .get(1)?
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())?;
-        let r = (f64::from(col.rgb.0) * factor).round().clamp(0.0, 255.0) as u8;
-        let g = (f64::from(col.rgb.1) * factor).round().clamp(0.0, 255.0) as u8;
-        let b = (f64::from(col.rgb.2) * factor).round().clamp(0.0, 255.0) as u8;
         return Some(Colour {
-            rgb: Rgb(r, g, b),
+            rgb: shade_rgb(col.rgb, factor),
             alpha: col.alpha,
         });
     }
 
     // lighter(color) -> shade(color, 1.3)
     if let Some(inner) = v.strip_prefix("lighter(").and_then(|s| s.strip_suffix(')')) {
-        let col = eval_color_depth(inner, known, next_depth, allow_fallback)?;
-        let r = (f64::from(col.rgb.0) * 1.3).round().clamp(0.0, 255.0) as u8;
-        let g = (f64::from(col.rgb.1) * 1.3).round().clamp(0.0, 255.0) as u8;
-        let b = (f64::from(col.rgb.2) * 1.3).round().clamp(0.0, 255.0) as u8;
+        let col = eval_color_depth(inner, resolver, next_depth)?;
         return Some(Colour {
-            rgb: Rgb(r, g, b),
+            rgb: shade_rgb(col.rgb, 1.3),
             alpha: col.alpha,
         });
     }
 
     // darker(color) -> shade(color, 0.7)
     if let Some(inner) = v.strip_prefix("darker(").and_then(|s| s.strip_suffix(')')) {
-        let col = eval_color_depth(inner, known, next_depth, allow_fallback)?;
-        let r = (f64::from(col.rgb.0) * 0.7).round().clamp(0.0, 255.0) as u8;
-        let g = (f64::from(col.rgb.1) * 0.7).round().clamp(0.0, 255.0) as u8;
-        let b = (f64::from(col.rgb.2) * 0.7).round().clamp(0.0, 255.0) as u8;
+        let col = eval_color_depth(inner, resolver, next_depth)?;
         return Some(Colour {
-            rgb: Rgb(r, g, b),
+            rgb: shade_rgb(col.rgb, 0.7),
             alpha: col.alpha,
         });
     }
@@ -673,8 +762,8 @@ fn eval_color_depth(
         if args.len() != 3 {
             return None;
         }
-        let c1 = eval_color_depth(args.first()?, known, next_depth, allow_fallback)?;
-        let c2 = eval_color_depth(args.get(1)?, known, next_depth, allow_fallback)?;
+        let c1 = eval_color_depth(args.first()?, resolver, next_depth)?;
+        let c2 = eval_color_depth(args.get(1)?, resolver, next_depth)?;
         let factor = parse_pct_or_num(args.get(2)?, 1.0)?.clamp(0.0, 1.0);
 
         let r = ((1.0 - factor) * f64::from(c1.rgb.0) + factor * f64::from(c2.rgb.0))
@@ -694,7 +783,7 @@ fn eval_color_depth(
         });
     }
 
-    // color-mix(in srgb|oklab|oklch, c1 [p1%], c2 [p2%])
+    // color-mix(in srgb|srgb-linear|oklab|oklch, c1 [p1%], c2 [p2%])
     if let Some(inner) = v
         .strip_prefix("color-mix(")
         .and_then(|s| s.strip_suffix(')'))
@@ -704,24 +793,33 @@ fn eval_color_depth(
             return None;
         }
         let space = args.first()?.trim().strip_prefix("in ")?.trim();
-        let (c1, p1_opt) = parse_color_and_pct(args.get(1)?, known, next_depth, allow_fallback)?;
-        let (c2, p2_opt) = parse_color_and_pct(args.get(2)?, known, next_depth, allow_fallback)?;
+        let (c1, p1_opt) = parse_color_and_pct(args.get(1)?, resolver, next_depth)?;
+        let (c2, p2_opt) = parse_color_and_pct(args.get(2)?, resolver, next_depth)?;
 
-        let (w1, w2) = match (p1_opt, p2_opt) {
+        let (w1, w2, alpha_multiplier) = match (p1_opt, p2_opt) {
             (Some(p1), Some(p2)) => {
                 let sum = p1 + p2;
                 if sum <= 0.0 {
                     // CSS Color 5 §2.1: both percentages summing to 0% is invalid.
                     return None;
                 }
-                (p1 / sum, p2 / sum)
+                let mult = if sum < 1.0 { sum } else { 1.0 };
+                (p1 / sum, p2 / sum, mult)
             }
-            (Some(p1), None) => (p1.clamp(0.0, 1.0), (1.0 - p1).clamp(0.0, 1.0)),
-            (None, Some(p2)) => ((1.0 - p2).clamp(0.0, 1.0), p2.clamp(0.0, 1.0)),
-            (None, None) => (0.5, 0.5),
+            (Some(p1), None) => (p1.clamp(0.0, 1.0), (1.0 - p1).clamp(0.0, 1.0), 1.0),
+            (None, Some(p2)) => ((1.0 - p2).clamp(0.0, 1.0), p2.clamp(0.0, 1.0), 1.0),
+            (None, None) => (0.5, 0.5, 1.0),
         };
 
-        let alpha = w1 * c1.alpha + w2 * c2.alpha;
+        let unscaled_alpha = w1 * c1.alpha + w2 * c2.alpha;
+        let alpha = (unscaled_alpha * alpha_multiplier).clamp(0.0, 1.0);
+        let unpre = |val: f64| {
+            if unscaled_alpha > 0.0 {
+                val / unscaled_alpha
+            } else {
+                0.0
+            }
+        };
 
         let rgb = match space {
             "oklab" => {
@@ -730,9 +828,9 @@ fn eval_color_depth(
                 let (r2_lin, g2_lin, b2_lin) = rgb_to_linear_srgb(c2.rgb);
                 let (l2, a2, b2) = linear_srgb_to_oklab(r2_lin, g2_lin, b2_lin);
 
-                let l = w1 * l1 + w2 * l2;
-                let a = w1 * a1 + w2 * a2;
-                let b = w1 * b1 + w2 * b2;
+                let l = unpre(w1 * l1 * c1.alpha + w2 * l2 * c2.alpha);
+                let a = unpre(w1 * a1 * c1.alpha + w2 * a2 * c2.alpha);
+                let b = unpre(w1 * b1 * c1.alpha + w2 * b2 * c2.alpha);
 
                 let (r_lin, g_lin, b_lin) = oklab_to_linear_srgb(l, a, b);
                 Rgb(
@@ -745,17 +843,26 @@ fn eval_color_depth(
                 let (l1, c1_val, h1) = rgb_to_oklch(c1.rgb);
                 let (l2, c2_val, h2) = rgb_to_oklch(c2.rgb);
 
-                let l = w1 * l1 + w2 * l2;
-                let c = w1 * c1_val + w2 * c2_val;
+                let l = unpre(w1 * l1 * c1.alpha + w2 * l2 * c2.alpha);
+                let c = unpre(w1 * c1_val * c1.alpha + w2 * c2_val * c2.alpha);
 
-                // Shortest hue arc
-                let mut diff = (h2 - h1) % 360.0;
-                if diff > 180.0 {
-                    diff -= 360.0;
-                } else if diff < -180.0 {
-                    diff += 360.0;
-                }
-                let h = (h1 + w2 * diff + 360.0) % 360.0;
+                let p1_powerless = c1_val <= 1e-6;
+                let p2_powerless = c2_val <= 1e-6;
+                let h = if p1_powerless && p2_powerless {
+                    0.0
+                } else if p1_powerless {
+                    h2
+                } else if p2_powerless {
+                    h1
+                } else {
+                    let mut diff = (h2 - h1) % 360.0;
+                    if diff > 180.0 {
+                        diff -= 360.0;
+                    } else if diff < -180.0 {
+                        diff += 360.0;
+                    }
+                    (h1 + w2 * diff + 360.0) % 360.0
+                };
 
                 oklch_to_rgb(l, c, h)
             }
@@ -763,26 +870,34 @@ fn eval_color_depth(
                 let (r1, g1, b1) = rgb_to_linear_srgb(c1.rgb);
                 let (r2, g2, b2) = rgb_to_linear_srgb(c2.rgb);
                 Rgb(
-                    (linear_to_srgb(w1 * r1 + w2 * r2) * 255.0)
+                    (linear_to_srgb(unpre(w1 * r1 * c1.alpha + w2 * r2 * c2.alpha)) * 255.0)
                         .round()
                         .clamp(0.0, 255.0) as u8,
-                    (linear_to_srgb(w1 * g1 + w2 * g2) * 255.0)
+                    (linear_to_srgb(unpre(w1 * g1 * c1.alpha + w2 * g2 * c2.alpha)) * 255.0)
                         .round()
                         .clamp(0.0, 255.0) as u8,
-                    (linear_to_srgb(w1 * b1 + w2 * b2) * 255.0)
+                    (linear_to_srgb(unpre(w1 * b1 * c1.alpha + w2 * b2 * c2.alpha)) * 255.0)
                         .round()
                         .clamp(0.0, 255.0) as u8,
                 )
             }
             "srgb" => {
-                // srgb interpolation
-                let r = (w1 * f64::from(c1.rgb.0) + w2 * f64::from(c2.rgb.0))
+                let r = (unpre(
+                    w1 * f64::from(c1.rgb.0) / 255.0 * c1.alpha
+                        + w2 * f64::from(c2.rgb.0) / 255.0 * c2.alpha,
+                ) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
-                let g = (w1 * f64::from(c1.rgb.1) + w2 * f64::from(c2.rgb.1))
+                let g = (unpre(
+                    w1 * f64::from(c1.rgb.1) / 255.0 * c1.alpha
+                        + w2 * f64::from(c2.rgb.1) / 255.0 * c2.alpha,
+                ) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
-                let b = (w1 * f64::from(c1.rgb.2) + w2 * f64::from(c2.rgb.2))
+                let b = (unpre(
+                    w1 * f64::from(c1.rgb.2) / 255.0 * c1.alpha
+                        + w2 * f64::from(c2.rgb.2) / 255.0 * c2.alpha,
+                ) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 Rgb(r, g, b)
@@ -860,62 +975,66 @@ const MAX_CSS_TOTAL: usize = 2 * 1024 * 1024;
 
 /// The text of a `gtk.css`, with the files it imports from its own folder
 /// put in place of the `@import`, as many themes keep their colours in
-/// `gtk-contained.css`. Imports of GResources, absolute paths, symlinks
-/// escaping the folder, repeated files, and oversized trees are left out.
+/// `gtk-contained.css`. Imports are resolved from the importing file's
+/// lexical parent so symlinked `gtk.css` or `colors.css` files from dotfile
+/// managers keep working, while GResources, non-relative targets, repeated
+/// files, depth-limited imports, and oversized trees are omitted.
 pub fn read_css(path: &Path) -> String {
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return String::new();
-    };
-    let Some(root) = canon.parent().map(Path::to_path_buf) else {
-        return String::new();
-    };
-    let mut visited = HashSet::new();
+    let mut visited = HashMap::new();
     let mut remaining = MAX_CSS_TOTAL;
-    read_css_at(&canon, &root, IMPORT_DEPTH, &mut visited, &mut remaining)
+    read_css_at(path, IMPORT_DEPTH, &mut visited, &mut remaining)
 }
 
 fn read_css_at(
     path: &Path,
-    root: &Path,
     depth: u8,
-    visited: &mut HashSet<PathBuf>,
+    visited: &mut HashMap<PathBuf, u8>,
     remaining: &mut usize,
 ) -> String {
     let Ok(canon) = std::fs::canonicalize(path) else {
+        *remaining = remaining.saturating_sub(64);
         return String::new();
     };
-    if !canon.starts_with(root) || !visited.insert(canon.clone()) {
+    let prev = visited.get(&canon).copied();
+    if prev.is_some_and(|prev_depth| prev_depth >= depth) {
         return String::new();
     }
+    let already_emitted = prev.is_some();
     let file_limit =
         (*remaining).min(usize::try_from(super::THEME_FILE_MAX).unwrap_or(usize::MAX)) as u64;
     if file_limit == 0 {
         return String::new();
     }
-    let Some(text) = super::read_bounded(&canon, file_limit) else {
+    let (text, consumed) = super::read_bounded_counted(&canon, file_limit);
+    *remaining = remaining.saturating_sub(consumed.max(64));
+    let Some(text) = text else {
+        visited.insert(canon, u8::MAX);
         return String::new();
     };
-    *remaining = remaining.saturating_sub(text.len());
+    visited.insert(canon, depth);
     let text = strip_comments(&text);
     let mut out = String::new();
+    let parent = path.parent();
     for statement in text.split(';') {
-        let import = statement
-            .trim()
-            .strip_prefix("@import")
-            .and_then(import_target)
-            .filter(|_| depth > 0)
-            .and_then(|t| canon.parent().map(|d| d.join(t)));
-        match import {
-            Some(child) => out.push_str(&read_css_at(
-                &child,
-                root,
-                depth.saturating_sub(1),
-                visited,
-                remaining,
-            )),
-            None => out.push_str(statement),
+        if let Some(rest) = statement.trim().strip_prefix("@import") {
+            if depth > 0
+                && let Some(t) = import_target(rest)
+                && let Some(dir) = parent
+            {
+                out.push_str(&read_css_at(
+                    &dir.join(t),
+                    depth.saturating_sub(1),
+                    visited,
+                    remaining,
+                ));
+                out.push(';');
+            }
+            continue;
         }
-        out.push(';');
+        if !already_emitted {
+            out.push_str(statement);
+            out.push(';');
+        }
     }
     out
 }
@@ -1026,27 +1145,38 @@ pub fn theme_css(name: &str, dark: bool) -> Option<PathBuf> {
     theme_css_in(&roots, name, dark)
 }
 
-/// `~/.config/gtk-4.0/settings.ini` or `~/.config/gtk-3.0/settings.ini`,
-/// where GTK settings tools write the theme's name.
-pub fn settings_ini() -> Option<PathBuf> {
-    let conf = super::host::config_dir()?;
-    let gtk4 = conf.join("gtk-4.0/settings.ini");
-    if gtk4.is_file() {
-        Some(gtk4)
-    } else {
-        Some(conf.join("gtk-3.0/settings.ini"))
-    }
+/// `~/.config/gtk-4.0` and `~/.config/gtk-3.0`, watched so edits to either
+/// `settings.ini` reload the theme.
+pub fn settings_dirs() -> Vec<PathBuf> {
+    let Some(conf) = super::host::config_dir() else {
+        return Vec::new();
+    };
+    vec![conf.join("gtk-4.0"), conf.join("gtk-3.0")]
 }
 
-/// The GTK theme's name from [`settings_ini`], for when the portal does
-/// not say.
-pub fn settings_theme() -> Option<String> {
-    let path = settings_ini()?;
-    let text = super::read_bounded(&path, super::THEME_FILE_MAX)?;
+fn read_settings_theme_file(path: &Path) -> Option<String> {
+    let text = super::read_bounded(path, super::THEME_FILE_MAX)?;
     text.lines().find_map(|l| {
         let (k, v) = l.split_once('=')?;
-        (k.trim() == "gtk-theme-name").then(|| v.trim().trim_matches('"').to_owned())
+        if k.trim() != "gtk-theme-name" {
+            return None;
+        }
+        let name = v.trim().trim_matches('"').trim();
+        (!name.is_empty()).then(|| name.to_owned())
     })
+}
+
+/// The GTK theme's name from `gtk-4.0/settings.ini` under `config_dir`,
+/// falling back to `gtk-3.0/settings.ini` when GTK 4 omits it.
+fn settings_theme_in(config_dir: &Path) -> Option<String> {
+    read_settings_theme_file(&config_dir.join("gtk-4.0/settings.ini"))
+        .or_else(|| read_settings_theme_file(&config_dir.join("gtk-3.0/settings.ini")))
+}
+
+/// The GTK theme's name from [`settings_dirs`], for when the portal does
+/// not say.
+pub fn settings_theme() -> Option<String> {
+    settings_theme_in(&super::host::config_dir()?)
 }
 
 /// A GTK palette, and whether its files named an accent: one they name
@@ -1424,22 +1554,70 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlink_escape_diamond_expansion_and_oversized_css() {
+    fn follows_symlinked_theme_files_drops_bad_imports_and_bounds_css() {
         let base = scratch("security");
         let outside = base.join("outside");
         let theme = base.join("theme");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&theme).unwrap();
 
-        // Symlink inside theme pointing outside must not be read.
-        let secret = outside.join("secret.css");
-        std::fs::write(&secret, "@define-color theme_bg_color #123456;").unwrap();
-        std::os::unix::fs::symlink(&secret, theme.join("escape.css")).unwrap();
-        std::fs::write(theme.join("gtk.css"), "@import \"escape.css\";").unwrap();
+        // Dotfile-manager setup: symlinked gtk.css resolves @import from its
+        // lexical parent, and a symlinked colors.css pointing outside is read.
+        let external_gtk = outside.join("real-gtk.css");
+        std::fs::write(&external_gtk, "@import \"colors.css\";").unwrap();
+        let external_colors = outside.join("real-colors.css");
+        std::fs::write(&external_colors, "@define-color theme_bg_color #123456;").unwrap();
+        std::os::unix::fs::symlink(&external_gtk, theme.join("gtk.css")).unwrap();
+        std::os::unix::fs::symlink(&external_colors, theme.join("colors.css")).unwrap();
         let colors = define_colors(&read_css(&theme.join("gtk.css")), false);
-        assert!(!colors.contains_key("theme_bg_color"));
+        assert_eq!(
+            colors.get("theme_bg_color").map(|c| c.rgb.hex()),
+            Some("#123456".to_owned())
+        );
 
-        // Repeated/diamond imports are each read at most once.
+        // Non-relative imports and depth-limited imports are dropped rather
+        // than emitted raw.
+        let bad_target = outside.join("secret.css");
+        std::fs::write(&bad_target, "@define-color leaked #654321;").unwrap();
+        std::fs::write(
+            theme.join("bad.css"),
+            "@import \"../outside/secret.css\"; @import url(\"resource:///org/gtk/theme.css\"); @define-color ok #010203;",
+        )
+        .unwrap();
+        let bad_expanded = read_css(&theme.join("bad.css"));
+        assert!(!bad_expanded.contains("@import"));
+        assert!(!bad_expanded.contains("#654321"));
+        assert!(bad_expanded.contains("#010203"));
+
+        std::fs::write(theme.join("d4.css"), "@define-color deep #999999;").unwrap();
+        std::fs::write(theme.join("d3.css"), "@import \"d4.css\";").unwrap();
+        let mut visited = HashMap::new();
+        let mut remaining = MAX_CSS_TOTAL;
+        let depth0 = read_css_at(&theme.join("d3.css"), 0, &mut visited, &mut remaining);
+        assert!(!depth0.contains("@import"));
+        assert!(!depth0.contains("#999999"));
+
+        // A depth-0 visit to z.css via x -> y -> z must not block expanding
+        // z.css's imports when gtk.css later imports z.css directly, and must
+        // not emit z.css's own rules twice.
+        std::fs::write(theme.join("deep-leaf.css"), "@define-color dl #13579b;").unwrap();
+        std::fs::write(
+            theme.join("z.css"),
+            "@import \"deep-leaf.css\"; @define-color zc #2468ac;",
+        )
+        .unwrap();
+        std::fs::write(theme.join("y.css"), "@import \"z.css\";").unwrap();
+        std::fs::write(theme.join("x.css"), "@import \"y.css\";").unwrap();
+        std::fs::write(
+            theme.join("revisit.css"),
+            "@import \"x.css\"; @import \"z.css\";",
+        )
+        .unwrap();
+        let revisited = read_css(&theme.join("revisit.css"));
+        assert_eq!(revisited.matches("#13579b").count(), 1);
+        assert_eq!(revisited.matches("#2468ac").count(), 1);
+
+        // Repeated/diamond imports are each emitted at most once (#770).
         std::fs::write(theme.join("leaf.css"), "@define-color c1 #abcdef;").unwrap();
         std::fs::write(
             theme.join("mid.css"),
@@ -1462,6 +1640,17 @@ mod tests {
         );
         std::fs::write(&oversized, big).unwrap();
         assert!(read_css(&oversized).is_empty());
+
+        // Invalid UTF-8 reads and failed canonicalize calls charge the budget.
+        let bad_utf8 = theme.join("bad-utf8.css");
+        std::fs::write(&bad_utf8, vec![0xffu8; 180]).unwrap();
+        let mut visited = HashMap::new();
+        let mut remaining = 200usize;
+        assert!(read_css_at(&bad_utf8, IMPORT_DEPTH, &mut visited, &mut remaining).is_empty());
+        assert_eq!(remaining, 20);
+        let missing = theme.join("missing.css");
+        assert!(read_css_at(&missing, IMPORT_DEPTH, &mut visited, &mut remaining).is_empty());
+        assert_eq!(remaining, 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1506,5 +1695,113 @@ mod tests {
         assert_eq!(c["forward_with_fallback"].rgb.hex(), "#222222");
         assert_eq!(c["missing_with_fallback"].rgb.hex(), "#333333");
         assert_eq!(c["uses_missing"].rgb.hex(), "#333333");
+    }
+
+    #[test]
+    fn demand_var_resolution_handles_nested_fallbacks_long_chains_and_winning_decls() {
+        let nested = ":root { --accent-bg-color:var(--base,#111); --base:var(--missing,#222); }";
+        let c1 = define_colors(nested, false);
+        assert_eq!(c1["base"].rgb.hex(), "#222222");
+        assert_eq!(c1["accent_bg_color"].rgb.hex(), "#222222");
+
+        let mut chain = String::from(":root {");
+        for i in 0..25 {
+            chain.push_str(&format!(" --c{i}: var(--c{});", i + 1));
+        }
+        chain.push_str(" --c25: #445566; }");
+        let c2 = define_colors(&chain, false);
+        assert_eq!(c2["c0"].rgb.hex(), "#445566");
+
+        let winning = ":root { --base:#fff; --base:var(--later); --accent-bg-color:var(--base); --later:#000; }";
+        let c3 = define_colors(winning, false);
+        assert_eq!(c3["base"].rgb.hex(), "#000000");
+        assert_eq!(c3["accent_bg_color"].rgb.hex(), "#000000");
+    }
+
+    #[test]
+    fn oklch_pct_chroma_hsl_shade_and_premultiplied_color_mix() {
+        let css = ":root {\n\
+            --oklch-pct: oklch(60% 25% 140);\n\
+            --oklch-num: oklch(60% 0.1 140);\n\
+            --shade-red: shade(#ff0000, 1.5);\n\
+            --mix-sub100: color-mix(in srgb, white 25%, black 25%);\n\
+            --mix-trans: color-mix(in srgb, white, transparent);\n\
+            --mix-oklab-trans: color-mix(in oklab, white, transparent);\n\
+            --mix-oklch-trans: color-mix(in oklch, white, transparent);\n\
+            --mix-linear-trans: color-mix(in srgb-linear, white, transparent);\n\
+        }";
+        let c = define_colors(css, false);
+        assert_eq!(c["oklch_pct"].rgb, c["oklch_num"].rgb);
+        assert_eq!(c["shade_red"].rgb.hex(), "#ff8080");
+        assert_eq!(c["mix_sub100"].rgb.hex(), "#808080");
+        assert!((c["mix_sub100"].alpha - 0.5).abs() < 1e-9);
+        for key in [
+            "mix_trans",
+            "mix_oklab_trans",
+            "mix_oklch_trans",
+            "mix_linear_trans",
+        ] {
+            assert_eq!(c[key].rgb.hex(), "#ffffff", "{key}");
+            assert!((c[key].alpha - 0.5).abs() < 1e-9, "{key}");
+        }
+    }
+
+    #[test]
+    fn repeated_noncyclic_import_emits_once_and_keeps_override() {
+        let d = scratch("repeat-import");
+        std::fs::write(d.join("base.css"), "@define-color window_bg_color #224466;").unwrap();
+        std::fs::write(
+            d.join("gtk.css"),
+            "@import \"base.css\"; @define-color window_bg_color #111111; @import \"base.css\";",
+        )
+        .unwrap();
+        let colors = define_colors(&read_css(&d.join("gtk.css")), false);
+        assert_eq!(colors["window_bg_color"].rgb.hex(), "#111111");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_theme_falls_back_from_gtk4_without_theme_name_to_gtk3() {
+        let d = scratch("settings-fallback");
+        std::fs::create_dir_all(d.join("gtk-4.0")).unwrap();
+        std::fs::create_dir_all(d.join("gtk-3.0")).unwrap();
+        std::fs::write(
+            d.join("gtk-4.0/settings.ini"),
+            "[Settings]\ngtk-font-name=Sans 11\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-theme-name=Arc-Dark\n",
+        )
+        .unwrap();
+        assert_eq!(settings_theme_in(&d), Some("Arc-Dark".to_owned()));
+
+        std::fs::write(
+            d.join("gtk-4.0/settings.ini"),
+            "[Settings]\ngtk-theme-name=Breeze\n",
+        )
+        .unwrap();
+        assert_eq!(settings_theme_in(&d), Some("Breeze".to_owned()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn adversarial_cyclic_fallbacks_and_deep_chains_terminate_boundedly() {
+        let mut exp_css = String::from(":root {\n");
+        for i in 0..40 {
+            let next = (i + 1) % 40;
+            exp_css.push_str(&format!("  --x{i}: var(--x{next}, var(--x{next}));\n"));
+        }
+        exp_css.push('}');
+        let exp_colors = define_colors(&exp_css, false);
+        assert!(exp_colors.is_empty());
+
+        let mut chain_css = String::from(":root {\n");
+        for i in 0..600 {
+            chain_css.push_str(&format!("  --c{i}: var(--c{});\n", i + 1));
+        }
+        chain_css.push_str("  --c600: #112233;\n}");
+        let _ = define_colors(&chain_css, false);
     }
 }

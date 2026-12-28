@@ -19,7 +19,7 @@ use totaldrop_core::{
     Event, IncomingOffer, PathOptions, PreparedSend, ReceiveOptions, SendOptions, Stop,
 };
 
-use totaldrop_l10n::reveal_text;
+use totaldrop_l10n::{is_hidden, reveal_text};
 
 use crate::bridge::stage::{Role, Stage};
 use crate::desktop;
@@ -81,6 +81,7 @@ pub mod qobject {
         #[qproperty(QString, shown_text, cxx_name = "shownText")]
         #[qproperty(bool, shown_short, cxx_name = "shownShort")]
         #[qproperty(bool, shown_hidden, cxx_name = "shownHidden")]
+        #[qproperty(QString, web_url, cxx_name = "webUrl")]
         type Transfer = super::TransferRust;
 
         /// Scan `paths`, reserve a code, then wait for the receiver and send.
@@ -108,6 +109,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "shownChars"]
         fn shown_chars(self: &Transfer) -> i32;
+
+        /// Whether `text` contains hidden control or Bidi characters (#770).
+        #[qinvokable]
+        #[cxx_name = "hasHiddenChars"]
+        fn has_hidden_chars(self: &Transfer, text: &QString) -> bool;
 
         /// The clipboard's text exactly, or empty (#326).
         #[qinvokable]
@@ -154,8 +160,8 @@ pub mod qobject {
         #[cxx_name = "codeFromLink"]
         fn code_from_link(self: &Transfer, text: &QString) -> QString;
 
-        /// `name \t bytes \t is-folder` for a local path or file URL; a
-        /// folder is -1 bytes until `measure` answers.
+        /// JSON `{"name", "bytes", "dir"}` for a local path or file URL; a
+        /// folder is -1 bytes until `measure` answers (#770).
         #[qinvokable]
         fn describe(self: &Transfer, path: &QString) -> QString;
 
@@ -180,10 +186,11 @@ pub mod qobject {
         #[cxx_name = "readQrImage"]
         fn read_qr_image(self: Pin<&mut Transfer>, title: &QString);
 
-        /// Save the rendezvous server. False if it is not a wss:// URL.
+        /// Save the rendezvous server. Returns `""` on success, `"invalid"` if
+        /// it is not a valid `wss://` URL, or `"storage"` if writing failed.
         #[qinvokable]
         #[cxx_name = "saveServer"]
-        fn save_server(self: Pin<&mut Transfer>, url: &QString) -> bool;
+        fn save_server(self: Pin<&mut Transfer>, url: &QString) -> QString;
 
         /// Turn privacy mode on or off and keep the choice. False, and
         /// unchanged, if the choice could not be saved.
@@ -191,10 +198,16 @@ pub mod qobject {
         #[cxx_name = "savePrivacyMode"]
         fn save_privacy_mode(self: Pin<&mut Transfer>, on: bool) -> bool;
 
-        /// Back to the default server.
+        /// Whether the configured rendezvous server passes validation (#770).
+        #[qinvokable]
+        #[cxx_name = "serverValid"]
+        fn server_valid(self: &Transfer) -> bool;
+
+        /// Back to the default server. Returns `""` on success or `"storage"`
+        /// if writing failed.
         #[qinvokable]
         #[cxx_name = "resetServer"]
-        fn reset_server(self: Pin<&mut Transfer>);
+        fn reset_server(self: Pin<&mut Transfer>) -> QString;
 
         /// A desktop notification, for when the window is in the background.
         #[qinvokable]
@@ -326,6 +339,9 @@ pub struct TransferRust {
     shown_short: bool,
     /// The text holds characters `shown_text` names by their code.
     shown_hidden: bool,
+    /// Normalized single `http://` or `https://` URL when the received
+    /// text is one safe web link, or empty (#54).
+    web_url: QString,
     session: Arc<Session>,
 }
 
@@ -345,22 +361,47 @@ struct Shown {
     short: bool,
     /// Some characters are named by their code.
     hidden: bool,
+    /// Normalized ASCII `http://` or `https://` URL when `text` is a single
+    /// safe web link (#54), or empty.
+    web_url: String,
+}
+
+fn text_has_hidden_chars(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (i, c) in text.char_indices() {
+        match c {
+            '\n' | '\t' => {}
+            '\r' if bytes.get(i + 1) == Some(&b'\n') => {}
+            c if is_hidden(c) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn shown(text: &str) -> Shown {
     let revealed = reveal_text(text);
-    // Only named characters make it differ; \r\n is shown as \n.
     let hidden = revealed != text.replace("\r\n", "\n");
+    // Never offer Open link when the payload holds hidden characters (#54, T17).
+    // Store the exact RFC 3986-encoded form passed to QDesktopServices::openUrl
+    // so the confirmation dialog always shows the exact URL that will open.
+    let web_url = if hidden {
+        String::new()
+    } else {
+        crate::bridge::launcher::rfc3986_web_url(text).unwrap_or_default()
+    };
     match revealed.char_indices().nth(SHOWN_CHARS) {
         Some((at, _)) => Shown {
             text: revealed[..at].to_owned(),
             short: true,
             hidden,
+            web_url,
         },
         None => Shown {
             text: revealed,
             short: false,
             hidden,
+            web_url,
         },
     }
 }
@@ -387,11 +428,34 @@ fn strings(l: &QStringList) -> Vec<String> {
         .collect()
 }
 
-fn path_of(s: &str) -> PathBuf {
-    match s.strip_prefix("file://") {
-        Some(rest) => PathBuf::from(desktop::percent_decode(rest)),
-        None => PathBuf::from(s),
+fn path_of(s: &str) -> Option<PathBuf> {
+    if s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        desktop::local_file_url_to_path(s)
+    } else if s.is_empty() || s.contains('\0') {
+        None
+    } else {
+        Some(PathBuf::from(s))
     }
+}
+
+fn describe_json(path: &str) -> String {
+    let Some(p) = path_of(path) else {
+        return serde_json::json!({ "name": "", "bytes": 0, "dir": false }).to_string();
+    };
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // A folder's size can take minutes to add up; it comes later, by
+    // `measure`, and is -1 until then.
+    let (bytes, dir) = match std::fs::metadata(&p) {
+        Ok(m) if m.is_dir() => (-1, true),
+        Ok(m) => (i64::try_from(m.len()).unwrap_or(i64::MAX), false),
+        Err(_) => (0, false),
+    };
+    serde_json::json!({ "name": name, "bytes": bytes, "dir": dir }).to_string()
 }
 
 /// The error kinds QML knows (Strings: `error` + kind).
@@ -406,11 +470,12 @@ fn kind(e: &totaldrop_core::Error) -> &'static str {
         E::Code(_) => "InvalidCode",
         E::Rendezvous(_) if e.is_bad_server_address() => "BadServer",
         E::Rendezvous(_) if e.is_rate_limited() => "RateLimited",
-        E::Rendezvous(_) => "Server",
+        E::Rendezvous(_) | E::RendezvousTimeout => "Server",
         E::Connect(_) => "Connect",
+        E::RelayLimitExceeded { .. } => "RelayLimitExceeded",
         E::InvalidOffer(_) => "InvalidOffer",
         E::Io(_) => "Storage",
-        _ => "Other",
+        E::Protocol(_) | E::Random => "Other",
     }
 }
 
@@ -519,6 +584,7 @@ impl qobject::Transfer {
         self.as_mut().set_shown_text(QString::default());
         self.as_mut().set_shown_short(false);
         self.as_mut().set_shown_hidden(false);
+        self.as_mut().set_web_url(QString::default());
         self.as_mut().set_stage(stage);
         g
     }
@@ -533,6 +599,7 @@ impl qobject::Transfer {
         self.as_mut().set_error_kind(QString::from(kind));
         self.as_mut().set_error_detail(QString::from(detail));
         self.as_mut().set_error_cause(QString::from(cause));
+        self.as_mut().set_web_url(QString::default());
         let stage = if kind == "Declined" && self.side() == Role::Send {
             Stage::Declined
         } else {
@@ -609,7 +676,7 @@ impl qobject::Transfer {
     }
 
     fn send(self: Pin<&mut Self>, paths: &QStringList, strong: bool) {
-        let paths: Vec<PathBuf> = strings(paths).iter().map(|p| path_of(p)).collect();
+        let paths: Vec<PathBuf> = strings(paths).iter().filter_map(|p| path_of(p)).collect();
         if paths.is_empty() {
             return;
         }
@@ -638,6 +705,10 @@ impl qobject::Transfer {
         count(SHOWN_CHARS)
     }
 
+    fn has_hidden_chars(&self, text: &QString) -> bool {
+        text_has_hidden_chars(&text.to_string())
+    }
+
     fn clipboard_text(&self) -> QString {
         crate::bridge::clipboard::clipboard_text()
     }
@@ -647,11 +718,17 @@ impl qobject::Transfer {
     }
 
     fn start_send(mut self: Pin<&mut Self>, source: Source, strong: bool) {
+        let server = self.opts_server();
         let g = self.as_mut().begin(Role::Send, Stage::Preparing);
         self.as_mut().set_is_text(matches!(source, Source::Text(_)));
+        if !Settings::valid_server(&server) {
+            self.as_mut()
+                .fail("BadServer", "invalid rendezvous server address", "");
+            return;
+        }
         let thread = self.qt_thread();
         let opts = SendOptions {
-            server: self.opts_server(),
+            server,
             words: if strong { 3 } else { 2 },
             paths: self.route(),
         };
@@ -719,10 +796,16 @@ impl qobject::Transfer {
 
     fn receive(mut self: Pin<&mut Self>, code: &QString) {
         let code = code.to_string();
+        let server = self.opts_server();
         let g = self.as_mut().begin(Role::Receive, Stage::Connecting);
+        if !Settings::valid_server(&server) {
+            self.as_mut()
+                .fail("BadServer", "invalid rendezvous server address", "");
+            return;
+        }
         let thread = self.qt_thread();
         let opts = ReceiveOptions {
-            server: self.opts_server(),
+            server,
             paths: self.route(),
         };
         let session = Arc::downgrade(&self.rust().session);
@@ -848,6 +931,8 @@ impl qobject::Transfer {
                                 .set_shown_text(QString::from(seen.text.as_str()));
                             obj.as_mut().set_shown_short(seen.short);
                             obj.as_mut().set_shown_hidden(seen.hidden);
+                            obj.as_mut()
+                                .set_web_url(QString::from(seen.web_url.as_str()));
                             obj.as_mut().set_received_text(QString::from(text.as_str()));
                             obj.as_mut().set_stage(Stage::Done);
                         }
@@ -889,6 +974,7 @@ impl qobject::Transfer {
         self.as_mut().set_shown_text(QString::default());
         self.as_mut().set_shown_short(false);
         self.as_mut().set_shown_hidden(false);
+        self.as_mut().set_web_url(QString::default());
         self.as_mut().set_is_text(false);
         self.as_mut().set_stage(Stage::Idle);
     }
@@ -919,19 +1005,7 @@ impl qobject::Transfer {
     }
 
     fn describe(&self, path: &QString) -> QString {
-        let p = path_of(&path.to_string());
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // A folder's size can take minutes to add up; it comes later, by
-        // `measure`, and is -1 until then.
-        let (bytes, dir) = match std::fs::metadata(&p) {
-            Ok(m) if m.is_dir() => (-1, true),
-            Ok(m) => (i64::try_from(m.len()).unwrap_or(i64::MAX), false),
-            Err(_) => (0, false),
-        };
-        QString::from(format!("{name}\t{bytes}\t{}", u8::from(dir)).as_str())
+        QString::from(describe_json(&path.to_string()).as_str())
     }
 
     fn measure(self: Pin<&mut Self>, path: &QString) {
@@ -941,7 +1015,9 @@ impl qobject::Transfer {
             let Ok(_turn) = MEASURING.acquire().await else {
                 return;
             };
-            let dir = path_of(&path);
+            let Some(dir) = path_of(&path) else {
+                return;
+            };
             let bytes = tokio::task::spawn_blocking(move || desktop::folder_size(&dir))
                 .await
                 .unwrap_or(0);
@@ -952,9 +1028,8 @@ impl qobject::Transfer {
     fn local_paths(&self, urls: &QList<QUrl>) -> QStringList {
         list(
             urls.iter()
-                .map(|u| u.to_string())
-                .filter(|u| u.starts_with("file://"))
-                .map(|u| path_of(&u).display().to_string()),
+                .filter_map(|u| desktop::local_file_url_to_path(&u.to_string()))
+                .map(|p| p.display().to_string()),
         )
     }
 
@@ -988,24 +1063,33 @@ impl qobject::Transfer {
         });
     }
 
-    fn save_server(mut self: Pin<&mut Self>, url: &QString) -> bool {
+    fn save_server(mut self: Pin<&mut Self>, url: &QString) -> QString {
         let url = url.to_string();
         if !Settings::valid_server(&url) {
-            return false;
+            return QString::from("invalid");
         }
         let mut s = Settings::load();
         s.server = Some(url.clone());
-        let _ = s.save();
+        if !s.save() {
+            return QString::from("storage");
+        }
         self.as_mut().set_server(QString::from(&url));
-        true
+        QString::from("")
     }
 
-    fn reset_server(mut self: Pin<&mut Self>) {
+    fn server_valid(&self) -> bool {
+        Settings::valid_server(&self.server().to_string())
+    }
+
+    fn reset_server(mut self: Pin<&mut Self>) -> QString {
         let mut s = Settings::load();
         s.server = None;
-        let _ = s.save();
+        if !s.save() {
+            return QString::from("storage");
+        }
         self.as_mut()
             .set_server(QString::from(totaldrop_core::rendezvous::DEFAULT_SERVER));
+        QString::from("")
     }
 
     fn notify(&self, title: &QString, body: &QString) {
@@ -1022,9 +1106,13 @@ impl cxx_qt::Initialize for qobject::Transfer {
         }
         let s = Settings::load();
         let default = totaldrop_core::rendezvous::DEFAULT_SERVER;
+        let server = s
+            .server
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(default);
         self.as_mut().set_default_server(QString::from(default));
-        self.as_mut()
-            .set_server(QString::from(s.server.as_deref().unwrap_or(default)));
+        self.as_mut().set_server(QString::from(server));
         self.as_mut().set_privacy_mode(s.privacy_mode);
         self.as_mut().set_destination(QString::from(
             desktop::downloads().display().to_string().as_str(),
@@ -1489,5 +1577,129 @@ mod tests {
         assert_eq!(kind(&e), "RateLimited");
         assert_eq!(connect_kind(&e), "RateLimited");
         assert_eq!(send_kind(&e), "RateLimited");
+    }
+
+    #[test]
+    fn rendezvous_timeout_reports_server_with_timed_out_cause() {
+        assert_eq!(kind(&E::RendezvousTimeout), "Server");
+        assert_eq!(connect_kind(&E::RendezvousTimeout), "Server");
+        assert_eq!(send_kind(&E::RendezvousTimeout), "Server");
+        assert_eq!(E::RendezvousTimeout.cause().as_str(), "TimedOut");
+    }
+
+    #[test]
+    fn shown_extracts_normalized_single_web_url() {
+        assert_eq!(
+            shown("  HTTPS://münchen.de/rathaus\r\n").web_url,
+            "https://xn--mnchen-3ya.de/rathaus"
+        );
+        assert_eq!(
+            shown("https://аррӏе.com/login").web_url,
+            "https://xn--80ak6aa92e.com/login"
+        );
+        // The shown URL uses the exact RFC 3986 encoding opened by Launcher::openWebUrl.
+        assert_eq!(
+            shown("https://en.wikipedia.org/w/api.php?action=query&titles=A|B").web_url,
+            "https://en.wikipedia.org/w/api.php?action=query&titles=A%7CB"
+        );
+        assert_eq!(
+            shown("https://example.com/docs#a#b").web_url,
+            "https://example.com/docs#a%23b"
+        );
+        // Payloads with hidden characters (bidi/control, lone \r, Unicode
+        // noncharacters) never offer Open link alongside receiveTextHidden.
+        for hidden_payload in [
+            "https://example.com/\u{202E}fdp.exe",
+            "https://example.com/\r",
+            "https://example.com/\u{FDD0}",
+        ] {
+            let s = shown(hidden_payload);
+            assert!(s.hidden, "{hidden_payload:?} should flag hidden");
+            assert_eq!(s.web_url, "", "{hidden_payload:?} must clear web_url");
+        }
+        let crlf = shown("https://example.com/\r\n");
+        assert!(!crlf.hidden);
+        assert_eq!(crlf.web_url, "https://example.com/");
+        for non_link in [
+            "plain note",
+            "http:/é",
+            "http:/éx",
+            "https:/é",
+            "https:/éx",
+            "http://[::ffff:127.0.0.1]/",
+            "See https://totaldrop.app",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "totaldrop://r/7-harbor-rocket",
+            "https://user:pass@evil.example.com/",
+        ] {
+            assert_eq!(shown(non_link).web_url, "", "{non_link:?}");
+        }
+    }
+
+    #[test]
+    fn a_hosted_relay_limit_is_named() {
+        let e = E::RelayLimitExceeded {
+            bytes: 3 * 1024 * 1024 * 1024,
+            limit: 2 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(kind(&e), "RelayLimitExceeded");
+        assert_eq!(connect_kind(&e), "RelayLimitExceeded");
+        assert_eq!(send_kind(&e), "RelayLimitExceeded");
+    }
+
+    #[test]
+    fn describe_json_preserves_tabs_html_and_bidi_without_delimiter_injection() {
+        let dir = temp_dest("describe");
+        let name = "a\t9999\t1<b>\u{202E}gpj.exe";
+        let file = dir.join(name);
+        std::fs::write(&file, b"hello").unwrap();
+        let raw = super::describe_json(file.to_str().unwrap());
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["name"].as_str(), Some(name));
+        assert_eq!(v["bytes"].as_i64(), Some(5));
+        assert_eq!(v["dir"].as_bool(), Some(false));
+
+        let dir_raw = super::describe_json(dir.to_str().unwrap());
+        let dv: serde_json::Value = serde_json::from_str(&dir_raw).unwrap();
+        assert_eq!(dv["bytes"].as_i64(), Some(-1));
+        assert_eq!(dv["dir"].as_bool(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_of_rejects_remote_file_urls_and_nul_bytes() {
+        assert_eq!(
+            super::path_of("file://localhost/tmp/ok.txt"),
+            Some(PathBuf::from("/tmp/ok.txt"))
+        );
+        assert_eq!(super::path_of("file://evil.example/tmp/x"), None);
+        assert_eq!(super::path_of("file:///tmp/a%00b"), None);
+        assert_eq!(super::path_of("/tmp/a\0b"), None);
+        assert_eq!(super::path_of(""), None);
+    }
+
+    #[test]
+    fn detects_hidden_characters_in_outgoing_text() {
+        for s in [
+            "",
+            "hello\r\nworld\t!",
+            "trailing\r",
+            "double\r\r\nline",
+            "mid\rcr",
+            "zwnj\u{200C}zwj\u{200D}ok",
+            "safe\u{202E}txt",
+            "zero\u{200B}width",
+            "ctrl\x07bell",
+            "line\u{2028}sep",
+        ] {
+            let expected = totaldrop_l10n::reveal_text(s) != s.replace("\r\n", "\n");
+            assert_eq!(super::text_has_hidden_chars(s), expected, "for {s:?}");
+        }
+        assert!(!super::text_has_hidden_chars("hello\r\nworld\t!"));
+        assert!(super::text_has_hidden_chars("safe\u{202E}txt"));
+        assert!(super::text_has_hidden_chars("zero\u{200B}width"));
+        assert!(super::text_has_hidden_chars("ctrl\x07bell"));
+        assert!(super::text_has_hidden_chars("trailing\r"));
     }
 }

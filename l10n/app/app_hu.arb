@@ -155,6 +155,7 @@
   "metainfoOnePackage": "Egyszerre csak egy Linux-csomagot használjon. A Flatpak és a .pkg, .deb vagy .rpm csomag neve azonos, ezért ha az egyik nyitva van, a másik indítása nem nyit új ablakot, hanem előtérbe hozza a nyitottat.",
   "otherPackageFlatpak": "A TotalDrop már nyitva van a Flatpakból, ezért az az ablak került előtérbe. Egyszerre csak egy csomagot használjon: ennek megnyitásához lépjen ki abból az ablakból.",
   "otherPackageSystem": "A TotalDrop már nyitva van a .pkg, .deb vagy .rpm csomagból, ezért az az ablak került előtérbe. Egyszerre csak egy csomagot használjon: ennek megnyitásához lépjen ki abból az ablakból.",
+  "sendFlatpakUnreadable": "Néhány elem nem olvasható be a Flatpakból. Válassza ki őket a Fájlok hozzáadása gombbal, vagy zárja be ezt az ablakot, és próbálja újra.",
   "sendText": "Szöveg küldése",
   "sendTextHint": "Írd be vagy illeszd be a küldendő szöveget",
   "sendTextTooLong": "Egy szöveg legfeljebb {size} lehet. A hosszabbat fájlként küldd.",
@@ -168,6 +169,7 @@
   "receiveTextHidden": "A szövegben rejtett karakterek vannak, ezek U+… alakban látszanak. Másoláskor a szöveget pontosan úgy kapod meg, ahogy érkezett.",
   "sendTextHidden": "A szövegben rejtett karakterek vannak, például irányjelek. Ezek is elküldésre kerülnek vele.",
   "sendClipboardKept": "A már beírt szöveg megmaradt, a vágólap nem lett felhasználva.",
+  "sendClipboardFilesKept": "A már kiválasztott fájlok megmaradtak, a vágólap nem lett felhasználva.",
   "sendTextShortened": "Csak a szöveg eleje látható, a teljes szöveg elküldésre kerül.",
   "receiveTextShortened": "Csak a szöveg eleje látható. A Szöveg másolása az egészet másolja.",
   "copyText": "Szöveg másolása",
@@ -196,5 +198,12 @@
   "openLinkTitle": "Megnyitja ezt a hivatkozást?",
   "openLinkBody": "Az alábbi cím a böngészőben nyílik meg.",
   "openLinkConfirm": "Megnyitás",
-  "openLinkFailed": "Egyetlen alkalmazás sem tudta megnyitni a hivatkozást ezen az eszközön."
+  "openLinkFailed": "Egyetlen alkalmazás sem tudta megnyitni a hivatkozást ezen az eszközön.",
+  "settingsShortcut": "Gyorsbillentyű",
+  "settingsShortcutBody": "Nyissa meg bárhonnan a TotalDropot a vágólap küldésre kész szövegével. Semmi sem indul el, amíg kódot nem hoz létre.",
+  "settingsShortcutUnset": "Nincs megadva",
+  "settingsShortcutSet": "Gyorsbillentyű megadása",
+  "settingsShortcutChange": "Gyorsbillentyű módosítása",
+  "settingsShortcutManual": "Ez az asztali környezet nem állít be innen alkalmazás-gyorsbillentyűket. Rendeljen billentyűt az asztali környezet vagy az ablakkezelő beállításaiban ehhez:",
+  "errorRelayLimitExceeded": "Ez az átvitel meghaladja a hosztolt továbbító méretkorlátját. Közvetlen átvitelhez kapcsold ki az adatvédelmi módot, vagy használj saját továbbítót."
 }

@@ -32,7 +32,7 @@ tar -C "$root" --exclude=./target --exclude=./dist --exclude=./.git \
 gzip -n "$work/$src.tar"
 
 docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" \
-  -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e SOURCE_DATE_EPOCH \
+  -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e SOURCE_DATE_EPOCH -e TOTALDROP_CARGO_CONFIG_RELRO=1 \
   -e "TD_SRC=$src" -v "$work:/w" "$image" sh -ec '
   mkdir -p /tmp/rpm/SOURCES && cp "/w/$TD_SRC.tar.gz" /tmp/rpm/SOURCES/
   tar xzf "/w/$TD_SRC.tar.gz" -C /tmp "$TD_SRC/packaging-common/rpm/totaldrop.spec"

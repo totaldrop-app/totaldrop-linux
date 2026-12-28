@@ -149,6 +149,7 @@ for sh_rpm in \
   grep -F -- 'CARGO_HOME=/tmp/cargo' "$sh_rpm" >/dev/null
 done
 for fp_yml in \
+  "$here/flatpak/app.totaldrop.TotalDrop.yml" \
   "$repo_root/target-x86_64/flatpak/app.totaldrop.TotalDrop.x86_64.yml" \
   "$repo_root/target-arm64/flatpak/app.totaldrop.TotalDrop.aarch64.yml"; do
   ! grep -F -- '--talk-name=org.freedesktop.Notifications' "$fp_yml" >/dev/null
@@ -158,5 +159,83 @@ for fp_yml in \
   grep -F -- '--filesystem=xdg-config/niri:ro' "$fp_yml" >/dev/null
   grep -F -- '--filesystem=xdg-config/cosmic:ro' "$fp_yml" >/dev/null
 done
+
+# 9. Full RELRO across all packaging-common recipes, target cargo-config files,
+#    and pinned ubuntu-24.04 runners (#29, totaldrop#1002).
+check_relro_count() {
+  file=$1
+  want=$2
+  got=$(grep -v '^[[:space:]]*#' "$here/$file" | grep -cE '(export[[:space:]]+.*RUSTFLAGS|base_a64_rustflags=|RUSTFLAGS:).*-C link-arg=-Wl,-z,relro,-z,now' || true)
+  if [ "$got" -lt "$want" ]; then
+    echo "FAIL: $file has $got non-comment Full RELRO RUSTFLAGS assignments, expected at least $want" >&2
+    exit 1
+  fi
+}
+check_relro_count debian/rules 1
+check_relro_count rpm/totaldrop.spec 2
+check_relro_count rpm/totaldrop-opensuse.spec 4
+check_relro_count arch/PKGBUILD 2
+check_relro_count alpine/APKBUILD 2
+check_relro_count build.sh 2
+check_relro_count appimage/build.sh 1
+check_relro_count cli/build-linux-cli.sh 1
+check_relro_count flatpak/app.totaldrop.TotalDrop.yml 1
+check_relro_count snap/snapcraft.yaml 1
+if [ "$(grep -v '^[[:space:]]*#' "$here/cli/build-linux-cli.sh" | grep -cF -- '-C link-arg=-z -C link-arg=relro -C link-arg=-z -C link-arg=now' || true)" -lt 1 ]; then
+  echo "FAIL: cli/build-linux-cli.sh must pass raw -z relro -z now flags to rust-lld" >&2
+  exit 1
+fi
+if ! grep -v '^[[:space:]]*#' "$here/cli/build-linux-cli.sh" | grep -F -- 'missing Full RELRO (GNU_RELRO + BIND_NOW)' >/dev/null || \
+   ! grep -v '^[[:space:]]*#' "$here/cli/build-linux-cli.sh" | grep -F -- 'expected DYNAMIC segment in glibc binary' >/dev/null; then
+  echo "FAIL: cli/build-linux-cli.sh must verify GNU_RELRO + BIND_NOW and glibc DYNAMIC segment" >&2
+  exit 1
+fi
+for cfile in appimage/build.sh build.sh; do
+  want_c=1
+  [ "$cfile" = build.sh ] && want_c=2
+  for pat in '-fstack-protector-strong' '-D_GLIBCXX_ASSERTIONS=1' '-Wl,-z,relro -Wl,-z,now'; do
+    got_c=$(grep -v '^[[:space:]]*#' "$here/$cfile" | grep -cF -- "$pat" || true)
+    if [ "$got_c" -lt "$want_c" ]; then
+      echo "FAIL: $cfile has $got_c non-comment '$pat' entries, expected at least $want_c" >&2
+      exit 1
+    fi
+  done
+done
+for rel in rpm/totaldrop-opensuse.spec cli/build-linux-cli.sh; do
+  if grep -v '^[[:space:]]*#' "$here/$rel" | grep -E 'CARGO_TARGET_.*_RUSTFLAGS=' | grep -vE '(-Wl,-z,relro,-z,now|-C link-arg=-z -C link-arg=relro -C link-arg=-z -C link-arg=now|base_a64_rustflags)' >/dev/null; then
+    echo "FAIL: $rel has a CARGO_TARGET_*_RUSTFLAGS assignment without Full RELRO" >&2
+    exit 1
+  fi
+done
+for cfg in target-x86_64/cargo-config.toml target-arm64/cargo-config.toml target-riscv64/cargo-config.toml; do
+  if ! grep -v '^[[:space:]]*#' "$repo_root/$cfg" | grep -F -- 'link-arg=-Wl,-z,relro,-z,now' >/dev/null; then
+    echo "FAIL: $cfg missing Full RELRO link-arg" >&2
+    exit 1
+  fi
+done
+grep -F -- 'sh packaging-common/linux/install.sh "" /app target/release' "$here/flatpak/app.totaldrop.TotalDrop.yml" >/dev/null
+for wf in "$repo_root"/.github/workflows/*.yml; do
+  if grep -v '^[[:space:]]*#' "$wf" | grep -F -- 'ubuntu-latest' >/dev/null; then
+    echo "FAIL: $wf must not use floating ubuntu-latest runner" >&2
+    exit 1
+  fi
+done
+
+for tw in \
+  "$repo_root/target-x86_64/deb/build-amd64.sh" \
+  "$repo_root/target-arm64/deb/build-arm64.sh" \
+  "$repo_root/target-x86_64/rpm/build-x86_64.sh" \
+  "$repo_root/target-arm64/rpm/build-aarch64.sh"; do
+  grep -F -- 'TOTALDROP_CARGO_CONFIG_RELRO=1' "$tw" >/dev/null
+done
+grep -F -- 'ifneq ($(TOTALDROP_CARGO_CONFIG_RELRO),1)' "$here/debian/rules" >/dev/null
+grep -F -- 'export DEB_LDFLAGS_MAINT_APPEND += -Wl,-z,relro,-z,now' "$here/debian/rules" >/dev/null
+for spec in rpm/totaldrop.spec rpm/totaldrop-opensuse.spec; do
+  [ "$(grep -cF -- 'TOTALDROP_CARGO_CONFIG_RELRO:-0' "$here/$spec")" -ge 2 ]
+  [ "$(grep -cF -- 'case " ${RUSTFLAGS:-} "' "$here/$spec")" -ge 2 ]
+done
+grep -F -- 'case " ${RUSTFLAGS:-} "' "$here/appimage/build.sh" >/dev/null
+grep -F -- '-Wp,-D_FORTIFY_SOURCE=2' "$here/appimage/build.sh" >/dev/null
+grep -F -- 'LC_ALL=C readelf -d -W "$bin"' "$here/cli/build-linux-cli.sh" >/dev/null
 
 echo "packaging hardening checks passed"

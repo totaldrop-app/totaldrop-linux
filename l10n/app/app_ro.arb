@@ -155,6 +155,7 @@
   "metainfoOnePackage": "Folosiți un singur pachet Linux odată. Flatpak-ul și pachetul .pkg, .deb sau .rpm au același nume, așa că, dacă unul este deschis, pornirea celuilalt aduce în față fereastra deschisă în loc să deschidă una nouă.",
   "otherPackageFlatpak": "TotalDrop este deja deschis din Flatpak, așa că acea fereastră a fost adusă în față. Folosiți un singur pachet odată: închideți acea fereastră pentru a-l deschide pe acesta.",
   "otherPackageSystem": "TotalDrop este deja deschis din pachetul .pkg, .deb sau .rpm, așa că acea fereastră a fost adusă în față. Folosiți un singur pachet odată: închideți acea fereastră pentru a-l deschide pe acesta.",
+  "sendFlatpakUnreadable": "Unele elemente nu pot fi citite din Flatpak. Alegeți-le cu Adaugă fișiere sau închideți această fereastră și încercați din nou.",
   "sendText": "Trimite text",
   "sendTextHint": "Scrieți sau lipiți textul de trimis",
   "sendTextTooLong": "Un text poate avea cel mult {size}. Trimiteți un text mai lung ca fișier.",
@@ -168,6 +169,7 @@
   "receiveTextHidden": "Textul conține caractere ascunse, afișate ca U+…. La copiere obțineți textul exact așa cum a sosit.",
   "sendTextHidden": "Textul conține caractere ascunse, cum ar fi marcaje de direcție. Acestea sunt trimise împreună cu el.",
   "sendClipboardKept": "Textul deja scris a fost păstrat; clipboardul nu a fost folosit.",
+  "sendClipboardFilesKept": "Fișierele deja selectate au fost păstrate; clipboardul nu a fost folosit.",
   "sendTextShortened": "Se afișează doar începutul textului; se trimite tot.",
   "receiveTextShortened": "Se afișează doar începutul textului. Copiază textul îl copiază pe tot.",
   "copyText": "Copiază textul",
@@ -196,5 +198,12 @@
   "openLinkTitle": "Deschideți acest link?",
   "openLinkBody": "Adresa de mai jos se va deschide în browser.",
   "openLinkConfirm": "Deschide",
-  "openLinkFailed": "Nicio aplicație de pe acest dispozitiv nu a putut deschide linkul."
+  "openLinkFailed": "Nicio aplicație de pe acest dispozitiv nu a putut deschide linkul.",
+  "settingsShortcut": "Scurtătură de tastatură",
+  "settingsShortcutBody": "Deschideți TotalDrop de oriunde cu textul din clipboard pregătit pentru trimitere. Nimic nu se trimite până nu creați un cod.",
+  "settingsShortcutUnset": "Nesetată",
+  "settingsShortcutSet": "Setează scurtătura",
+  "settingsShortcutChange": "Schimbă scurtătura",
+  "settingsShortcutManual": "Acest mediu desktop nu setează scurtături de aplicații de aici. Asociați o tastă în setările mediului desktop sau ale gestionarului de ferestre cu:",
+  "errorRelayLimitExceeded": "Acest transfer depășește limita de dimensiune a releului găzduit. Dezactivează modul de confidențialitate pentru un transfer direct sau folosește un releu găzduit propriu."
 }

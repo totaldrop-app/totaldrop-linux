@@ -83,12 +83,13 @@ modules:
         CARGO_HOME: /run/build/totaldrop/cargo
         CARGO_NET_OFFLINE: "true"
         QMAKE: /usr/bin/qmake
+        RUSTFLAGS: "-C link-arg=-Wl,-z,relro,-z,now"
         # No build times in the Qt resources (#252, #266; why:
-        # packaging/check-versions.sh).
+        # packaging-common/check-versions.sh).
         CXX_QT_AUTORCC_OPTIONS: --format-version:1:--no-zstd
     build-commands:
       - cargo build --release --locked --offline -p totaldrop-linux -p totaldrop-cli
-      - sh packaging/linux/install.sh "" /app target/release
+      - sh packaging-common/linux/install.sh "" /app target/release
     sources:
       - type: dir
         path: ../..
@@ -96,14 +97,6 @@ modules:
           - .git
           - target
           - dist
-          - app/build
-          # Not needed, and the Android signing settings must never be
-          # copied anywhere (CLAUDE.md).
-          - app/android
-          - app/ios
-          - site
-          - app/.dart_tool
-          - fuzz/target
           - .flatpak-builder
           - flatpak-build
           - flatpak-repo

@@ -8,6 +8,14 @@ export CARGO_TARGET_DIR = $(CURDIR)/target
 # No build times in the embedded Qt resources, for the build and the tests
 # alike (#252, #266; why: packaging/check-versions.sh).
 export CXX_QT_AUTORCC_OPTIONS = --format-version:1:--no-zstd
+export DEB_LDFLAGS_MAINT_APPEND += -Wl,-z,relro,-z,now
+# When target-* wrappers supply .cargo/config.toml (which sets CPU flags,
+# LLD, and Full RELRO), leave RUSTFLAGS unset so Cargo does not override it.
+ifneq ($(TOTALDROP_CARGO_CONFIG_RELRO),1)
+  ifeq (,$(findstring -C link-arg=-Wl,-z,relro,-z,now,$(RUSTFLAGS)))
+    export RUSTFLAGS := $(strip $(RUSTFLAGS) -C link-arg=-Wl,-z,relro,-z,now)
+  endif
+endif
 
 ifeq ($(DEB_HOST_ARCH),amd64)
   RUST_TARGET = x86_64-unknown-linux-gnu
