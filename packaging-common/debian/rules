@@ -12,8 +12,9 @@ export DEB_LDFLAGS_MAINT_APPEND += -Wl,-z,relro,-z,now
 # When target-* wrappers supply .cargo/config.toml (which sets CPU flags,
 # LLD, and Full RELRO), leave RUSTFLAGS unset so Cargo does not override it.
 ifneq ($(TOTALDROP_CARGO_CONFIG_RELRO),1)
-  ifeq (,$(findstring -C link-arg=-Wl,-z,relro,-z,now,$(RUSTFLAGS)))
-    export RUSTFLAGS := $(strip $(RUSTFLAGS) -C link-arg=-Wl,-z,relro,-z,now)
+  RELRO_FLAG := -C link-arg=-Wl,-z,relro,-z,now
+  ifeq (,$(findstring $(RELRO_FLAG),$(RUSTFLAGS)))
+    export RUSTFLAGS := $(strip $(RUSTFLAGS) $(RELRO_FLAG))
   endif
 endif
 
