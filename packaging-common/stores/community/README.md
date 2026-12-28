@@ -15,6 +15,6 @@ managers and independent Linux distributions:
 - **Slackware (`slackware/totaldrop.SlackBuild`):** SlackBuild script and package description (`slack-desc`).
 - **Homebrew (`homebrew/totaldrop-cli.rb`):** Standalone formula template for `totaldrop-cli`.
 
-Per Requirement R3 and [ADR 0015](../../docs/kararlar/0015-paket-yoneticileri.md),
+Per Requirement R3 and [ADR 0015](https://github.com/totaldrop-app/totaldrop-core/blob/main/docs/decisions/0015-package-managers.md),
 these recipes are maintained and stored locally in the source tree as canonical
 references without requiring automatic publishing to third-party remote stores.
